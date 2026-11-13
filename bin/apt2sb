@@ -483,7 +483,7 @@ fi
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 require_live_layout
-for command in chroot env find findmnt mount mktemp python3 realpath savechanges umount; do
+for command in chroot env find findmnt mount mktemp python3 realpath savechanges umount minios-dpkg-state; do
     command -v "$command" >/dev/null 2>&1 || {
         echo "Required command not found: $command" >&2
         exit 1
@@ -520,6 +520,8 @@ else
     mkdir -p -- "$TMP/work"
     mount -t overlay overlay -o lowerdir="$LOWERS",upperdir="$CHANGES",workdir="$TMP/work" "$UNION"
 fi
+
+minios-dpkg-state prepare-lowers "$UNION" "$LOWERS"
 
 for dir in boot dev proc sys tmp media mnt run; do
     mkdir -p -- "$UNION/$dir"

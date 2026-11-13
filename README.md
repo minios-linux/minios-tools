@@ -8,6 +8,11 @@ MiniOS Tools provides utilities for creating, managing, and customizing MiniOS l
 
 ## Tools
 
+Package-bearing modules use decomposed dpkg metadata prepared by
+`minios-dpkg-state` from the matching MiniOS build. Writable build roots and
+persistence snapshots retain an ordinary full status file. Modules carrying a
+dpkg database from previous MiniOS builds are not supported.
+
 ### System Building
 - **apt2sb** - Install packages from repositories and package them into modules
 - **script2sb** - Package modules from changes made by installation scripts

@@ -458,6 +458,11 @@ if [[ $TEST_MODE == true ]]; then
         TEMP_PARENT=${TMPDIR:-$test_root}
     fi
     MKSQUASHFS_BIN=${MINIOS_TOOLS_TEST_MKSQUASHFS:-}
+    if [[ -n ${MINIOS_TOOLS_TEST_DPKG_STATE:-} ]]; then
+        state_test=$(/usr/bin/realpath -e -- "$MINIOS_TOOLS_TEST_DPKG_STATE") ||
+            die 1 "Invalid test dpkg state tool"
+        path_in_test_root "$state_test" || die 1 "Test dpkg state tool is outside the test root"
+    fi
     UNSQUASHFS_BIN=${MINIOS_TOOLS_TEST_UNSQUASHFS:-}
     if [[ $MODE == module ]]; then
         [[ -n $MKSQUASHFS_BIN && -n $UNSQUASHFS_BIN ]] || die 1 "$(gettext "Test capture tools were not provided")"
@@ -530,7 +535,7 @@ if [[ $TEST_MODE == true ]]; then
         MKSQUASHFS_LEADER_EXIT MKSQUASHFS_NO_QUIET \
         UNSQUASHFS_FAIL_PATTERN SAVECHANGES_TEST_PAUSE_BEFORE_COPY \
         SAVECHANGES_TEST_FAIL_OUTPUT_DIR_FSYNC SAVECHANGES_TEST_PAUSE_AFTER_PUBLISH \
-        SAVECHANGES_TEST_XATTR_EPERM SAVECHANGES_TEST_METADATA_NOOP; do
+        SAVECHANGES_TEST_XATTR_EPERM SAVECHANGES_TEST_METADATA_NOOP MINIOS_TOOLS_TEST_DPKG_STATE; do
         [[ -z ${!test_name+x} ]] || ENGINE_ENV+=("$test_name=${!test_name}")
     done
 fi

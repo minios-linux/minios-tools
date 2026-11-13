@@ -156,6 +156,8 @@ assert_output_contains() {
 
 @test "session candidate compresses once in private output storage" {
     write_file "$CHANGES/etc/minios-session" data
+    write_file "$CHANGES/var/lib/dpkg/status" 'ordinary persistence status'
+    write_file "$CHANGES/var/lib/dpkg/.minios-merge/status.base" 'persistence baseline'
     mkdir -p "$TEST_ROOT/ram work"
     chmod 0700 "$OUTPUT_DIR" "$TEST_ROOT/ram work"
     target="$OUTPUT_DIR/.changes.sb.new-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -164,6 +166,8 @@ assert_output_contains() {
         --work-parent "$TEST_ROOT/ram work"
     [ "$status" -eq 0 ]
     [ -f "$target" ]
+    cmp "$CHANGES/var/lib/dpkg/status" "$TEST_ROOT/direct output state/tree/var/lib/dpkg/status"
+    cmp "$CHANGES/var/lib/dpkg/.minios-merge/status.base" "$TEST_ROOT/direct output state/tree/var/lib/dpkg/.minios-merge/status.base"
     [ "$(stat -c '%a' "$target")" = 600 ]
     [ "$(find "$OUTPUT_DIR" -maxdepth 1 -name 'savechanges.*' | wc -l)" -eq 0 ]
 }
@@ -184,8 +188,11 @@ assert_output_contains() {
 @test "exact preserves session data while clean removes privacy-sensitive classes" {
     write_file "$CHANGES/etc/default/minios" defaults
     write_file "$CHANGES/usr/bin/session-tool" software
-    write_file "$CHANGES/var/lib/dpkg/status" packages
-    write_file "$CHANGES/var/lib/dpkg/.minios-merge/status.base" internal-dpkg-baseline
+    state_tool=${MINIOS_DPKG_STATE_TEST_TOOL:-$(command -v minios-dpkg-state)}
+    cp "$state_tool" "$TEST_TOOLS/minios-dpkg-state"
+    export MINIOS_TOOLS_TEST_DPKG_STATE="$TEST_TOOLS/minios-dpkg-state"
+    write_file "$CHANGES/var/lib/dpkg/status" $'Package: fixture\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1\n'
+    write_file "$CHANGES/var/lib/dpkg/.minios-merge/status.base" ''
     write_file "$CHANGES/home/live/Documents/note.txt" private-home
     write_file "$CHANGES/root/admin.txt" private-root
     write_file "$CHANGES/var/log/session.log" private-log
@@ -227,7 +234,10 @@ assert_output_contains() {
     [ "$status" -eq 0 ]
     [ ! -e "$clean_state/tree/etc/default/minios" ]
     [ -f "$clean_state/tree/usr/bin/session-tool" ]
-    [ -f "$clean_state/tree/var/lib/dpkg/status" ]
+    [ ! -e "$clean_state/tree/var/lib/dpkg/status" ]
+    [ -f "$clean_state/tree/var/lib/dpkg/status.d/format" ]
+    "$state_tool" compose "$TEST_ROOT/reconstructed.status" "$clean_state/tree"
+    cmp "$CHANGES/var/lib/dpkg/status" "$TEST_ROOT/reconstructed.status"
     [ ! -e "$clean_state/tree/home" ]
     [ ! -e "$clean_state/tree/root" ]
     [ ! -e "$clean_state/tree/var/log" ]

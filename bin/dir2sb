@@ -332,6 +332,14 @@ SOURCE_BOUND="/proc/$$/fd/$SOURCE_FD"
 [[ $(stat -Lc '%d:%i' -- "$SOURCE_BOUND") == "$SOURCE_DEVICE:$SOURCE_INODE" ]] ||
     die 5 "$(gettext "Source directory changed during validation")"
 
+if [[ -e $SOURCE_BOUND/var/lib/dpkg/status || -L $SOURCE_BOUND/var/lib/dpkg/status ]]; then
+    die 3 "Monolithic module status is not supported; run minios-dpkg-state pack on a private tree with its build baseline."
+fi
+if [[ -e $SOURCE_BOUND/var/lib/dpkg/status.d || -L $SOURCE_BOUND/var/lib/dpkg/status.d ]]; then
+    /usr/bin/minios-dpkg-state validate "$SOURCE_BOUND" ||
+        die 3 "Invalid module package state; run minios-dpkg-state pack on a private tree with its build baseline."
+fi
+
 # Compression tuning.
 declare -a COMP_OPTS=()
 case $COMP_TYPE in

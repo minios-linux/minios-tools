@@ -868,6 +868,14 @@ activate() {
     fi
 
     # add current branch to aufs union
+    if [[ -e $TGT/var/lib/dpkg/status || -L $TGT/var/lib/dpkg/status ||
+          -e $TGT/var/lib/dpkg/status.d || -L $TGT/var/lib/dpkg/status.d ]] &&
+       ! /usr/bin/minios-dpkg-state validate "$TGT"; then
+        umount "$TGT"
+        rmdir "$TGT"
+        [ -z "$COPIED" ] || rm -f -- "$COPIED"
+        die "Unsupported module dpkg state; rebuild the module"
+    fi
     mount -t aufs -o "remount,add:1:$TGT=rr+wh" aufs /
     if [ $? -ne 0 ]; then
         umount "$TGT"
@@ -1089,13 +1097,10 @@ fix_system() {
             # fix caches
             /usr/sbin/minios-update-cache "$BUNDLES" 2>/dev/null
         fi
-        if [ -x "/usr/sbin/minios-update-dpkg" ]; then
-            # The package database must match the new branch set before sb
-            # returns.  Running this in the background leaves a window where
-            # dpkg can still see records from a module that was just removed.
-            /usr/sbin/minios-update-dpkg "$BUNDLES" "$CHANGES" 2>/dev/null
-        fi
     fi
+    # Package state is required for every mode, not only user/cache merging.
+    /usr/sbin/minios-update-dpkg "$BUNDLES" "$CHANGES" ||
+        die "Cannot refresh dpkg state after changing modules"
 }
 
 aufs_support() {

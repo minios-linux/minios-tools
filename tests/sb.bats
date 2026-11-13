@@ -46,7 +46,7 @@ load_sb_functions() {
 
 @test "package rejects only incompatible installed live-config versions" {
     control="$BATS_TEST_DIRNAME/../debian/control"
-    run grep -Fx 'Breaks: minios-live-config (<< 11.0.5.20)' "$control"
+    run grep -Fx 'Breaks: minios-live-config (<< 12.0.0)' "$control"
     [ "$status" -eq 0 ]
     run grep -E '^(Depends|Recommends):.*minios-live-config' "$control"
     [ "$status" -ne 0 ]

@@ -787,6 +787,7 @@ def rooted(path, prefixes):
 INTERNAL_NAMES = {
     b".wh..wh.orph", b".wh..wh.plnk", b".wh..wh.aufs", b".wh..wh.pwd.lock",
     b".minios-merge",
+    b".minios-build",
 }
 
 
@@ -2134,6 +2135,10 @@ def execute(arguments):
     if direct_text not in ("0", "1"):
         fail("invalid private session output request")
     direct_session_output = direct_text == "1"
+    if direct_session_output:
+        # A persistence image is not a distributable module. Preserve the
+        # baseline alongside its full status so the next boot can reconcile it.
+        INTERNAL_NAMES.discard(b".minios-merge")
     test_mode = test_text == "1"
     TEST_MODE = test_mode
     owner_uid = int(owner_text) if owner_text else None
@@ -2304,6 +2309,67 @@ def execute(arguments):
         staging = os.fsencode("/proc/self/fd/{}/tree".format(temp_fd))
         copy_plan(root_fd, root_metadata, entries, selected, stripped_opaque,
                   profile, backend, staging)
+        # A persistence checkpoint restores an ordinary writable database.
+        # Exported modules instead carry only build-time package-state deltas.
+        # Work exclusively on the already captured, private tree, never on the
+        # mounted upper or on a live dpkg database.
+        staged_status = os.path.join(staging, b"var/lib/dpkg/status")
+        if not direct_session_output and os.path.lexists(staged_status):
+            # Internal baselines are deliberately excluded from the exported
+            # tree. Read the original via retained, no-follow descriptors and
+            # pass a private copy explicitly to the state tool.
+            baseline = None
+            for relative in (b"var/lib/dpkg/.minios-build", b"var/lib/dpkg/.minios-merge"):
+                try:
+                    parent = safe_open_dir(root_fd, relative)
+                except FileNotFoundError:
+                    continue
+                try:
+                    try:
+                        source = os.open(b"status.base", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                         dir_fd=parent)
+                    except FileNotFoundError:
+                        continue
+                    try:
+                        before = os.fstat(source)
+                        if not stat.S_ISREG(before.st_mode):
+                            fail("dpkg baseline is not a regular file")
+                        target = os.open(b"dpkg-baseline", os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                                         0o600, dir_fd=temp_fd)
+                        with os.fdopen(target, "wb") as destination:
+                            while True:
+                                block = os.read(source, 65536)
+                                if not block:
+                                    break
+                                destination.write(block)
+                        after = os.fstat(source)
+                        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                                after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                            fail("dpkg baseline changed during capture")
+                        baseline = "/proc/self/fd/{}/dpkg-baseline".format(temp_fd)
+                    finally:
+                        os.close(source)
+                finally:
+                    os.close(parent)
+                if baseline is not None:
+                    break
+            if baseline is None:
+                fail("cannot export module dpkg state without a build/module baseline")
+            state_tool = trusted_tool(
+                os.environ.get("MINIOS_TOOLS_TEST_DPKG_STATE", "/usr/bin/minios-dpkg-state")
+                if test_mode else "/usr/bin/minios-dpkg-state", test_mode)
+            if run_tool([state_tool, "pack", os.fsdecode(staging), baseline],
+                        pass_fds=(temp_fd,), child_env=child_env,
+                        stdout=sys.stderr) != 0:
+                fail("cannot export module dpkg state (build baseline is required)")
+        elif not direct_session_output and os.path.lexists(
+                os.path.join(staging, b"var/lib/dpkg/status.d")):
+            state_tool = trusted_tool(
+                os.environ.get("MINIOS_TOOLS_TEST_DPKG_STATE", "/usr/bin/minios-dpkg-state")
+                if test_mode else "/usr/bin/minios-dpkg-state", test_mode)
+            if run_tool([state_tool, "validate", os.fsdecode(staging)],
+                        pass_fds=(temp_fd,), child_env=child_env, stdout=sys.stderr) != 0:
+                fail("invalid decomposed module dpkg state")
         tree_fd = os.open(b"tree", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                           dir_fd=temp_fd)
         try:

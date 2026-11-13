@@ -17,6 +17,15 @@ setup() {
     chmod 0755 "$TOOLS/mksquashfs" "$TOOLS/unsquashfs"
 }
 
+@test "raw dpkg status cannot be published as an old-format module" {
+    mkdir -p "$SRC/var/lib/dpkg"
+    printf 'Package: fixture\nVersion: 1\n\n' >"$SRC/var/lib/dpkg/status"
+    run "$DIR2SB" "$SRC" "$OUT/old-format.sb"
+    [ "$status" -ne 0 ]
+    [[ $output == *'Monolithic module status is not supported'* ]]
+    [ ! -e "$OUT/old-format.sb" ]
+}
+
 write_file() {
     local path=$1
     shift
