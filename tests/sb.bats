@@ -201,6 +201,35 @@ load_sb_functions() {
     [ ! -d "$BUNDLES/05-extra.sb" ]
 }
 
+@test "retrying an active module republishes dpkg status without mounting again" {
+    load_sb_functions
+    local module="$TEST_ROOT/05-extra.sb"
+    RAMSTORE="$TEST_ROOT/modules"
+    mkdir -p "$RAMSTORE"
+    echo module >"$module"
+    cp "$module" "$RAMSTORE/05-extra.sb"
+    aufs_manifest_lock() { :; }
+    print_branches() { printf 'branch\t%s\n' "$backing"; }
+    mount() { exit 23; }
+    refresh_dpkg() { [[ -e "$TEST_ROOT/space" ]] || exit 1; echo refreshed; }
+    fix_system() { refresh_dpkg; echo caches; }
+    restart_xfce_panel() { echo panel; }
+    for backing in "$module" "$RAMSTORE/05-extra.sb"; do
+        mkdir -p "$AUFS_BRANCH_LOCK.pending"
+        touch "$AUFS_BRANCH_LOCK.pending/05-extra.sb"
+        rm -f "$TEST_ROOT/space"
+        run activate_and_refresh "$module"
+        [ "$status" = 1 ]
+        touch "$TEST_ROOT/space"
+        run activate_and_refresh "$module"
+        [ "$status" = 0 ]
+        [[ $output == $'refreshed\ncaches\npanel\nMiniOS bundle activated: 05-extra.sb' ]]
+        run activate_and_refresh "$module"
+        [ "$status" = 0 ]
+        [ "$output" = refreshed ]
+    done
+}
+
 @test "bundle matching follows bext instead of assuming sb" {
     load_sb_functions
 
@@ -692,7 +721,7 @@ load_sb_functions() {
     [ "$(cat "$log")" = $'capture\nstop\nmanifest-remove\nmount-del\numount\nfix-system\nrestore' ]
 }
 
-@test "restored Xfce panel does not inherit the AUFS inventory lock fd" {
+@test "restored Xfce panel does not inherit the AUFS or dpkg locks" {
     load_sb_functions
     result="$TEST_ROOT/panel-fds"
     fake_setpriv="$TEST_ROOT/setpriv"
@@ -704,7 +733,11 @@ exec "$@"
 SH
     cat >"$fake_panel" <<SH
 #!/bin/bash
-if [ -e /proc/\$\$/fd/9 ]; then printf '%s\n' open; else printf '%s\n' closed; fi >"$result"
+if [[ -e /proc/\$\$/fd/9 || -e /proc/\$\$/fd/64 || -e /proc/\$\$/fd/65 ]]; then
+    printf '%s\n' open
+else
+    printf '%s\n' closed
+fi >"$result"
 printf '%s\n' "\$*" >>"$result"
 SH
     chmod +x "$fake_setpriv" "$fake_panel"
@@ -718,13 +751,15 @@ SH
     XFCE_PANEL_ENV=("HOME=$TEST_ROOT")
     XFCE_PANEL_ARGS=(--display :42 --sm-client-id test-client)
     exec 9>"$TEST_ROOT/lock"
+    exec 64>"$TEST_ROOT/frontend-lock" 65>"$TEST_ROOT/db-lock"
+    MINIOS_DPKG_FRONTEND_FD=64 MINIOS_DPKG_DB_FD=65
 
     restore_xfce_panel
     for _ in $(seq 1 50); do [ -s "$result" ] && break; sleep 0.02; done
 
     [ "$(sed -n '1p' "$result")" = closed ]
     [ "$(sed -n '2p' "$result")" = '--display :42 --sm-client-id test-client' ]
-    exec 9>&-
+    exec 9>&- 64>&- 65>&-
 }
 
 @test "deactivate restores the Xfce panel when AUFS rejects branch removal" {

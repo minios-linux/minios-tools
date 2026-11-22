@@ -840,6 +840,18 @@ activate() {
         die "file not found $SB"
     fi
 
+    aufs_manifest_lock -x || die "Cannot lock AUFS branch inventory"
+    ACTIVATION_PENDING="${AUFS_BRANCH_LOCK}.pending/$BAS"
+    local active
+    active=$(print_branches) || die "Cannot inspect active AUFS branches"
+    if cut -f2 <<<"$active" | grep -Fxq -- "$SB" ||
+       { [[ -f $RAMSTORE/$BAS ]] && cut -f2 <<<"$active" | grep -Fxq -- "$RAMSTORE/$BAS" &&
+         cmp -s -- "$SB" "$RAMSTORE/$BAS"; }; then
+        # Resume the normal post-mount path only if it was interrupted.
+        [[ ! -f $ACTIVATION_PENDING ]] || return 0
+        refresh_dpkg
+        exit 0
+    fi
     # check if the file is part of aufs union, if yes we need to copy it outside
     if df -- "$SB" | cut -d " " -f 1 | grep -q aufs; then
         TGT="$RAMSTORE"
@@ -849,13 +861,6 @@ activate() {
         if [ $? -ne 0 ]; then die "Error copying file to $TGT/$BAS. Not enough free RAM or disk space?"; fi
         SB="$TGT/$BAS"
         COPIED="$SB"
-    fi
-
-    aufs_manifest_lock -x || die "Cannot lock AUFS branch inventory"
-
-    # check if this particular file is already activated
-    if print_branches | cut -f 2 | grep -Fxq -- "$SB"; then
-        exit
     fi
 
     # mount remount,add
@@ -868,13 +873,16 @@ activate() {
     fi
 
     # add current branch to aufs union
-    if [[ -e $TGT/var/lib/dpkg/status || -L $TGT/var/lib/dpkg/status ||
-          -e $TGT/var/lib/dpkg/status.d || -L $TGT/var/lib/dpkg/status.d ]] &&
+    if [[ -d $TGT/var/lib/dpkg ]] &&
        ! /usr/bin/minios-dpkg-state validate "$TGT"; then
         umount "$TGT"
         rmdir "$TGT"
         [ -z "$COPIED" ] || rm -f -- "$COPIED"
         die "Unsupported module dpkg state; rebuild the module"
+    fi
+    if ! mkdir -p -- "${ACTIVATION_PENDING%/*}" || ! touch -- "$ACTIVATION_PENDING"; then
+        umount "$TGT"; rmdir "$TGT"
+        die "Cannot record pending module activation"
     fi
     mount -t aufs -o "remount,add:1:$TGT=rr+wh" aufs /
     if [ $? -ne 0 ]; then
@@ -891,7 +899,6 @@ activate() {
         die "Cannot update AUFS branch inventory"
     fi
 
-    echo "MiniOS bundle activated: $BAS"
 }
 
 # Preserve the invoking user's Xfce panel session across a runtime module
@@ -989,6 +996,7 @@ restore_xfce_panel() {
         # The AUFS inventory lock uses fd 9.  Do not let the restarted panel
         # inherit it, otherwise the lock would survive the sb process.
         exec 9>&-
+        release_dpkg_locks
         "$XFCE_PANEL_SETPRIV" \
             --reuid="$XFCE_PANEL_UID" --regid="$XFCE_PANEL_GID" --init-groups \
             "$XFCE_PANEL_ENV_BIN" -i "${XFCE_PANEL_ENV[@]}" \
@@ -1087,7 +1095,20 @@ deactivate() {
     # runtime caches.  The EXIT trap still restores it on every failure path.
 }
 
+release_dpkg_locks() {
+    if [[ -n ${MINIOS_DPKG_DB_FD:-} ]]; then exec {MINIOS_DPKG_DB_FD}>&-; fi
+    if [[ -n ${MINIOS_DPKG_FRONTEND_FD:-} ]]; then exec {MINIOS_DPKG_FRONTEND_FD}>&-; fi
+    unset MINIOS_DPKG_DB_FD MINIOS_DPKG_FRONTEND_FD MINIOS_DPKG_LOCKED
+}
+
+refresh_dpkg() {
+    /usr/sbin/minios-update-dpkg "$BUNDLES" "$CHANGES" ||
+        die "Cannot refresh dpkg state after changing modules"
+}
+
 fix_system() {
+    refresh_dpkg
+    release_dpkg_locks
     if [ "${LIVE_MODULE_MODE:-}" = "merged" ]; then
         if [ -x "/usr/sbin/minios-update-users" ]; then
             # fix users
@@ -1098,9 +1119,6 @@ fix_system() {
             /usr/sbin/minios-update-cache "$BUNDLES" 2>/dev/null
         fi
     fi
-    # Package state is required for every mode, not only user/cache merging.
-    /usr/sbin/minios-update-dpkg "$BUNDLES" "$CHANGES" ||
-        die "Cannot refresh dpkg state after changing modules"
 }
 
 aufs_support() {
@@ -1110,6 +1128,14 @@ aufs_support() {
         echo "Runtime module changes require an AUFS root; current root union is $ROOT." >&2
         brief_help
     fi
+}
+
+activate_and_refresh() {
+    activate "$1"
+    fix_system
+    restart_xfce_panel
+    rm -f -- "$ACTIVATION_PENDING" || die "Cannot finish pending activation"
+    echo "MiniOS bundle activated: ${ACTIVATION_PENDING##*/}"
 }
 
 if [[ $# -eq 0 ]]; then
@@ -1219,17 +1245,21 @@ if [ -r /etc/live/config.conf ]; then
     . /etc/live/config.conf
 fi
 
+if [[ $1 == activate || $1 == deactivate ]]; then
+    aufs_support
+    if [[ ${MINIOS_DPKG_LOCKED:-} != 1 ]]; then
+        exec /usr/bin/minios-dpkg-state locked / /usr/bin/env MINIOS_DPKG_LOCKED=1 "$0" "$@"
+    fi
+    compgen -G '/var/lib/dpkg/updates/[0-9]*' >/dev/null &&
+        die "Complete pending dpkg updates before changing modules"
+fi
 case "$1" in
 "activate")
     [ $# -ge 2 ] || brief_help
-    aufs_support
-    activate "$2"
-    fix_system
-    restart_xfce_panel
+    activate_and_refresh "$2"
     ;;
 "deactivate")
     [ $# -ge 2 ] || brief_help
-    aufs_support
     deactivate "$2"
     fix_system
     restore_xfce_panel
