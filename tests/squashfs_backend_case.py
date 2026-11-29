@@ -7,9 +7,11 @@ import json
 import os
 import sys
 import tempfile
+from unittest.mock import patch
 
 ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
+import minios_savechanges_engine as capture_engine
 import minios_squashfs_session as squashfs_backend
 from minios_squashfs_session import SquashfsSaveError, SquashfsSessionSaver
 
@@ -82,7 +84,11 @@ def fake_capture(payload=b"hsqs-new-snapshot", mutate=None, expected_work_parent
 
 def saver_for(changes):
     saver = SquashfsSessionSaver(sessions_dir=changes)
-    saver._validate_runtime = lambda session_id: {"boot_id": "boot-test"}
+    selected = os.stat(changes)
+    saver._validate_runtime = lambda session_id: {
+        "boot_id": "boot-test", "sessions_device": str(selected.st_dev),
+        "sessions_inode": str(selected.st_ino),
+    }
     saver._run_savechanges = fake_capture()
     return saver
 
@@ -264,6 +270,29 @@ def case_generation_changed():
             assert stream.read() == b"hsqs-replacement"
 
 
+def case_store_changed():
+    with tempfile.TemporaryDirectory() as root:
+        changes, _session, old = setup_session(root)
+        saver = saver_for(changes)
+        moved = changes + ".moved"
+        def replace_store(_result, _output_path):
+            os.rename(changes, moved)
+            setup_session(root)
+        saver._run_savechanges = fake_capture(mutate=replace_store)
+        try:
+            saver.save("1")
+        except SquashfsSaveError as error:
+            assert "persistence storage changed during save" in str(error)
+        else:
+            raise AssertionError("store replacement was accepted")
+        for path in (changes, moved):
+            session = os.path.join(path, "1")
+            with open(os.path.join(session, "changes.sb"), "rb") as stream:
+                assert stream.read() == old
+            assert not any(name.startswith(".changes.sb.new-") for name in os.listdir(session))
+            assert not os.path.exists(os.path.join(path, "session.json"))
+
+
 def case_metadata_failure():
     with tempfile.TemporaryDirectory() as root:
         changes, session, _old = setup_session(root)
@@ -300,28 +329,99 @@ def case_runtime_state_dynblk_field():
         saver = SquashfsSessionSaver(
             sessions_dir=changes, boot_state_file=boot_state, boot_id_file=boot_id)
         saver._detect_filesystem = lambda: "ext4"
-        old_paths = squashfs_backend.SESSION_PATHS
-        squashfs_backend.SESSION_PATHS = (changes,)
+        assert saver._validate_runtime("1")["dynblk_device"] == "none"
+        with open(boot_state, "w", encoding="utf-8") as stream:
+            stream.write(state.replace("dynblk_device=none", "dynblk_device=/dev/dynblk0"))
         try:
-            assert saver._validate_runtime("1")["dynblk_device"] == "none"
-            with open(boot_state, "w", encoding="utf-8") as stream:
-                stream.write(state.replace("dynblk_device=none", "dynblk_device=/dev/dynblk0"))
-            try:
-                saver._validate_runtime("1")
-            except SquashfsSaveError as error:
-                assert "not active in this boot" in str(error)
-            else:
-                raise AssertionError("SquashFS accepted a dynblk device in runtime state")
-            with open(boot_state, "w", encoding="utf-8") as stream:
-                stream.write(state.replace("encryption=none", "encryption=luks"))
-            try:
-                saver._validate_runtime("1")
-            except SquashfsSaveError as error:
-                assert "not active in this boot" in str(error)
-            else:
-                raise AssertionError("SquashFS accepted encrypted runtime state")
-        finally:
-            squashfs_backend.SESSION_PATHS = old_paths
+            saver._validate_runtime("1")
+        except SquashfsSaveError as error:
+            assert "not active in this boot" in str(error)
+        else:
+            raise AssertionError("SquashFS accepted a dynblk device in runtime state")
+        with open(boot_state, "w", encoding="utf-8") as stream:
+            stream.write(state.replace("encryption=none", "encryption=luks"))
+        try:
+            saver._validate_runtime("1")
+        except SquashfsSaveError as error:
+            assert "not active in this boot" in str(error)
+        else:
+            raise AssertionError("SquashFS accepted encrypted runtime state")
+
+
+def case_selected_store():
+    with tempfile.TemporaryDirectory() as root:
+        data = os.path.join(root, "memory", "toram", "custom source")
+        changes, _session, _old = setup_session(data)
+        decoy, _session, _old = setup_session(os.path.join(root, "default"))
+        legacy_parent = os.path.join(root, "lib")
+        os.symlink(data, legacy_parent)
+        selected = os.stat(changes)
+        state = {"sessions_device": str(selected.st_dev),
+                 "sessions_inode": str(selected.st_ino)}
+        saver = SquashfsSessionSaver()
+        with patch.object(squashfs_backend, "SESSION_PATHS",
+                          (decoy, os.path.join(legacy_parent, "changes"))):
+            with patch.object(squashfs_backend, "live_data_path", return_value=data):
+                saver._select_sessions_dir(state)
+                assert saver.sessions_dir == changes
+            with patch.object(squashfs_backend, "live_data_path", return_value=None):
+                saver._select_sessions_dir(state)
+                assert saver.sessions_dir == changes
+            with patch.object(squashfs_backend, "live_data_path",
+                              return_value=os.path.dirname(decoy)):
+                try:
+                    saver._select_sessions_dir(state)
+                except SquashfsSaveError as error:
+                    assert "storage changed" in str(error)
+                else:
+                    raise AssertionError("identity mismatch fell back to the legacy store")
+            with patch.object(squashfs_backend, "live_data_path",
+                              side_effect=ValueError("Invalid MiniOS data path authority")):
+                try:
+                    saver._select_sessions_dir(state)
+                except SquashfsSaveError as error:
+                    assert "Invalid MiniOS data path authority" in str(error)
+                else:
+                    raise AssertionError("invalid authority fell back to the legacy store")
+
+
+def case_store_mount_escaping():
+    with tempfile.TemporaryDirectory() as root:
+        changes, _session, _old = setup_session(os.path.join(root, r"custom \040 source"))
+        mountpoint = changes.replace("\\", "\\134").replace(" ", "\\040")
+        mountinfo = (
+            "1 0 0:1 / / rw - overlay overlay rw\n"
+            "2 1 0:2 / {} rw - ext4 /dev/vda2 rw\n".format(mountpoint))
+        saver = SquashfsSessionSaver(sessions_dir=changes)
+        with patch("builtins.open", return_value=io.StringIO(mountinfo)):
+            assert saver._detect_filesystem() == "ext4"
+
+
+def case_mounted_attestation():
+    branch = b"/run/initramfs/memory/bundles/00-core.sb"
+    mounted = b"/dev/loop17"
+    digest = hashlib.sha256(b"mounted bytes").hexdigest()
+    result = capture_engine.module_fingerprint([(b"00-core.sb", 13, digest)])
+    with patch.object(capture_engine, "mounted_branch_source", return_value=mounted):
+        with patch.object(capture_engine, "hash_mounted_module", return_value=(13, digest)) as hash_module:
+            with patch.object(capture_engine, "live_data_path",
+                              return_value="/run/initramfs/memory/data/otheros") as authority:
+                assert capture_engine.running_base_fingerprint(
+                    [branch], "overlayfs", "/proc/self/mountinfo", False, "") == result
+                authority.assert_called_once_with()
+                hash_module.assert_called_once_with(mounted)
+            with patch.object(capture_engine, "live_data_path",
+                              side_effect=ValueError("Invalid MiniOS data path authority")):
+                try:
+                    capture_engine.running_base_fingerprint(
+                        [branch], "overlayfs", "/proc/self/mountinfo", False, "")
+                except capture_engine.CaptureError as error:
+                    assert "Invalid MiniOS data path authority" in str(error)
+                else:
+                    raise AssertionError("invalid live authority was accepted")
+                assert capture_engine.running_base_fingerprint(
+                    [branch], "overlayfs", "/proc/self/mountinfo", False, "",
+                    mounted_root="/private/union") == result
 
 
 CASES = {
@@ -335,8 +435,12 @@ CASES = {
     "manual-shutdown": case_manual_shutdown_rejected,
     "identity": case_identity_mismatch,
     "generation": case_generation_changed,
+    "store-changed": case_store_changed,
     "metadata": case_metadata_failure,
     "runtime-state-dynblk-field": case_runtime_state_dynblk_field,
+    "selected-store": case_selected_store,
+    "store-mount-escaping": case_store_mount_escaping,
+    "mounted-attestation": case_mounted_attestation,
 }
 
 

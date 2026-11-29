@@ -17,6 +17,10 @@ import sys
 import threading
 import time
 
+if __name__ == "__main__":
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from minios_live_paths import live_data_path
+
 
 class CaptureError(Exception):
     pass
@@ -692,38 +696,23 @@ def module_fingerprint(records):
     return digest.hexdigest()
 
 
-def discover_running_source(test_path):
-    if test_path:
-        candidates = [os.fsencode(test_path)]
-    else:
-        candidates = [
-            b"/run/initramfs/memory/data/minios", b"/run/initramfs/memory/medium/minios",
-            b"/run/initramfs/memory/iso/minios", b"/lib/live/mount/data/minios",
-            b"/lib/live/mount/medium/minios", b"/lib/live/mount/iso/minios",
-        ]
-    found = []
-    for candidate in candidates:
-        try:
-            metadata = os.stat(candidate, follow_symlinks=False)
-        except OSError:
-            continue
-        if stat.S_ISDIR(metadata.st_mode) and not stat.S_ISLNK(metadata.st_mode):
-            found.append(os.path.realpath(candidate))
-    if len(set(found)) > 1:
-        fail("multiple running MiniOS sources were discovered")
-    return found[0] if found else None
-
-
 def running_base_fingerprint(lowerdirs, backend, mountinfo_path, test_mode,
-                             running_source_path):
-    source = discover_running_source(running_source_path)
-    if source is None and test_mode:
+                             running_source_path, mounted_root="/"):
+    if test_mode and not running_source_path:
         return None
+    if not test_mode and mounted_root == "/":
+        # Validate the boot record when present, but never substitute files on
+        # that medium (or in toram) for the bytes in the mounted lower branches.
+        try:
+            live_data_path()
+        except ValueError as error:
+            fail(str(error))
     module_paths = {}
     # Production attestation hashes the backing source of each actually mounted
     # lower branch.  The source-tree lookup exists only for the non-root test
     # fallback and must not treat numbered persistence snapshots as base modules.
-    if source is not None and test_mode:
+    if test_mode:
+        source = os.fsencode(running_source_path)
         for directory, directory_names, file_names in os.walk(source, followlinks=False):
             directory_names[:] = [name for name in directory_names
                                   if not os.path.islink(os.path.join(directory, name))]
@@ -759,8 +748,8 @@ def running_base_fingerprint(lowerdirs, backend, mountinfo_path, test_mode,
         fail("mounted base modules are unavailable")
     records = []
     for name in selected_names:
-        branch = mounted_branches[name]
-        mounted_source = mounted_branch_source(mountinfo_path, branch, test_mode)
+        branch = mounted_branches.get(name)
+        mounted_source = mounted_branch_source(mountinfo_path, branch, test_mode) if branch else None
         if mounted_source is None:
             mounted_source = module_paths.get(name) if test_mode else None
         if mounted_source is None:
@@ -2229,7 +2218,8 @@ def execute(arguments):
         boot_id = read_boot_id(boot_id_path)
         fingerprint = source_fingerprint(root_metadata, backend, boot_id)
         base_fingerprint = (running_base_fingerprint(
-            lowerdirs, backend, mountinfo_path, test_mode, running_source_path)
+            lowerdirs, backend, mountinfo_path, test_mode, running_source_path,
+            mounted_root)
                             if mode == "module" else None)
         child_env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
                      "LC_ALL": "C.UTF-8", "LANG": "C.UTF-8"}
@@ -2593,26 +2583,27 @@ def execute(arguments):
             pass
 
 
-signal.signal(signal.SIGINT, signal_handler)
-signal.signal(signal.SIGTERM, signal_handler)
-signal.signal(signal.SIGUSR1, signal_handler)
+if __name__ == "__main__":
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
+    signal.signal(signal.SIGUSR1, signal_handler)
 
-try:
-    if len(sys.argv) < 2 or sys.argv[1] != "execute":
-        fail("invalid helper command")
-    execute(sys.argv[2:])
-except Cancelled:
-    if JSON_MODE:
-        json_event({"type": "phase", "phase": "cancelled"})
-    else:
-        print("P:cancelled", flush=True)
-    print("E: capture cancelled", file=sys.stderr, flush=True)
-    raise SystemExit(130)
-except CaptureError as error:
-    print("E: {}".format(error), file=sys.stderr, flush=True)
-    raise SystemExit(1)
-except (OSError, TypeError, UnicodeError, ValueError) as error:
-    print("E: capture filesystem error: {}".format(error), file=sys.stderr, flush=True)
-    raise SystemExit(1)
-finally:
-    shutdown_cancel_monitor()
+    try:
+        if len(sys.argv) < 2 or sys.argv[1] != "execute":
+            fail("invalid helper command")
+        execute(sys.argv[2:])
+    except Cancelled:
+        if JSON_MODE:
+            json_event({"type": "phase", "phase": "cancelled"})
+        else:
+            print("P:cancelled", flush=True)
+        print("E: capture cancelled", file=sys.stderr, flush=True)
+        raise SystemExit(130)
+    except CaptureError as error:
+        print("E: {}".format(error), file=sys.stderr, flush=True)
+        raise SystemExit(1)
+    except (OSError, TypeError, UnicodeError, ValueError) as error:
+        print("E: capture filesystem error: {}".format(error), file=sys.stderr, flush=True)
+        raise SystemExit(1)
+    finally:
+        shutdown_cancel_monitor()

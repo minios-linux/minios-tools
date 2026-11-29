@@ -23,6 +23,29 @@ load_sb_functions() {
     }
 }
 
+mock_next_boot_mounts() {
+    data_source=/dev/data-alias
+    data_device=8:1
+    perch_source=/dev/perch-alias
+    perch_device=8:2
+    findmnt() {
+        case "$*" in
+        "-rn --nofsroot --mountpoint $LIVE/perch -o SOURCE")
+            [ -n "$perch_source" ] && printf '%s\n' "$perch_source" ;;
+        "-rn --nofsroot --target $data -o SOURCE")
+            [ -n "$data_source" ] && printf '%s\n' "$data_source" ;;
+        *) return 1 ;;
+        esac
+    }
+    stat() {
+        case "${!#}" in
+        /dev/data-alias) printf 'block special file:%s\n' "$data_device" ;;
+        /dev/perch-alias) printf 'block special file:%s\n' "$perch_device" ;;
+        *) return 1 ;;
+        esac
+    }
+}
+
 @test "help and version remain rootless queries" {
     run "$SB" help
     [ "$status" -eq 0 ]
@@ -250,7 +273,7 @@ load_sb_functions() {
     : >"$LIVE/perch/minios/modules/60-extra.mymod"
 
     discover_data_root() { printf '%s\n' "$data"; }
-    extra_modules_root() { printf '%s\n' "$LIVE/perch/minios/modules"; }
+    extra_data_root() { printf '%s\n' "$LIVE/perch/minios"; }
     boot_arg_value() {
         [ "$1" = bext ] && printf '%s\n' mymod
     }
@@ -269,7 +292,7 @@ load_sb_functions() {
     for file in 00-core.sb 01-kernel.sb 05-apps.sb 06-browser.sb; do : >"$data/$file"; done
 
     discover_data_root() { printf '%s\n' "$data"; }
-    extra_modules_root() { return 1; }
+    extra_data_root() { return 1; }
     boot_arg_value() {
         case "$1" in
         load) printf '%s\n' '00-06' ;;
@@ -290,6 +313,7 @@ load_sb_functions() {
     data="$target/minios"
     mkdir -p "$data/boot"
     : >"$data/00-core.sb"
+    run_data_path() { return 1; }
     findmnt() {
         printf '%s\n' "$target"
     }
@@ -299,20 +323,95 @@ load_sb_functions() {
     [ "$output" = "$data" ]
 }
 
-@test "external module source requires the separate store mount" {
+@test "next-boot uses the shared selection and keeps the bundle content check" {
+    load_sb_functions
+    data="$TEST_ROOT/custom MiniOS"
+    run_data_path() { printf '%s\n' "$data"; }
+    bundle_extension() { printf '%s\n' sb; }
+    findmnt() { printf '%s\n' "unexpected mount search" >&2; return 3; }
+
+    mkdir -p "$data/boot"
+    run discover_data_root
+    [ "$status" -eq 1 ]
+    [ -z "$output" ]
+
+    : >"$data/00-core.sb"
+    run discover_data_root
+    [ "$status" -eq 0 ]
+    [ "$output" = "$data" ]
+}
+
+@test "next-boot never searches other mounts for invalid or missing native boot authority" {
+    load_sb_functions
+    target="$TEST_ROOT/other medium"
+    mkdir -p "$target/minios/boot"
+    : >"$target/minios/00-core.sb"
+    findmnt() { printf '%s\n' "$target"; }
+
+    run_data_path() { return 2; }
+    run discover_data_root
+    [ "$status" -eq 2 ]
+    [ -z "$output" ]
+
+    LIVE=/run/initramfs/memory
+    run_data_path() { return 1; }
+    run discover_data_root
+    [ "$status" -eq 1 ]
+    [ -z "$output" ]
+}
+
+@test "external module source requires a mount on a distinct block device" {
     load_sb_functions
     data="$TEST_ROOT/data/minios"
-    root="$LIVE/perch/minios/modules"
-    mkdir -p "$root"
+    mkdir -p "$LIVE/perch/minios/modules" "$data"
+    mock_next_boot_mounts
 
-    findmnt() { return 1; }
-    run extra_modules_root "$data"
-    [ "$status" -ne 0 ]
-
-    findmnt() { return 0; }
-    run extra_modules_root "$data"
+    run extra_data_root "$data"
     [ "$status" -eq 0 ]
-    [ "$output" = "$root" ]
+    [ "$output" = "$LIVE/perch/minios" ]
+
+    perch_device="$data_device"
+    run extra_data_root "$data"
+    [ "$status" -eq 1 ]
+    [ -z "$output" ]
+
+    perch_device=8:2
+    data_source=tmpfs
+    run extra_data_root "$data"
+    [ "$status" -eq 1 ]
+    [ -z "$output" ]
+
+    data_source=/dev/data-alias
+    perch_source=""
+    run extra_data_root "$data"
+    [ "$status" -eq 1 ]
+    [ -z "$output" ]
+}
+
+@test "next-boot ignores a sibling MiniOS tree on a second mount of the system device" {
+    load_sb_functions
+    data="$TEST_ROOT/data/custom tree/minios"
+    decoy="$LIVE/perch/minios"
+    mkdir -p "$data/modules" "$decoy/modules" "$decoy/modules-disabled"
+    : >"$data/00-core.sb"
+    : >"$data/modules/50-selected.sb"
+    : >"$decoy/00-core.sb"
+    : >"$decoy/modules/51-decoy.sb"
+    : >"$decoy/modules-disabled/52-disabled-decoy.sb"
+    discover_data_root() { printf '%s\n' "$data"; }
+    storage_path_is_durable_writable() { return 0; }
+    boot_arg_value() { return 1; }
+    mock_next_boot_mounts
+    perch_device="$data_device"
+
+    run print_next_boot json
+    [ "$status" -eq 0 ]
+    run python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert [(m["name"],m["source"]) for m in d["modules"]] == [("00-core.sb", sys.argv[2] + "/00-core.sb"), ("50-selected.sb", sys.argv[2] + "/modules/50-selected.sb")]; assert not d["disabled_modules"]' "$output" "$data"
+    [ "$status" -eq 0 ]
+
+    run next_boot_add_target "$data"
+    [ "$status" -eq 0 ]
+    [ "$output" = "$data/modules" ]
 }
 
 @test "next-boot JSON publishes no result after candidate failure" {
@@ -432,7 +531,7 @@ load_sb_functions() {
     load_sb_functions
     data="$TEST_ROOT/data/minios"
     mkdir -p "$data/changes"
-    findmnt() { return 0; }
+    mock_next_boot_mounts
     storage_path_is_durable_writable() { return 0; }
 
     run next_boot_add_target "$data"
@@ -447,7 +546,7 @@ load_sb_functions() {
     : >"$data/config.conf"
     : >"$data/00-core.sb"
     : >"$LIVE/perch/minios/00-core.sb"
-    findmnt() { [ "$*" = "-rn --mountpoint $LIVE/perch" ]; }
+    mock_next_boot_mounts
     discover_data_root() { printf '%s\n' "$data"; }
     run print_next_boot json
     [ "$status" -eq 0 ]

@@ -23,29 +23,27 @@ console_fail() {
     printf '[ FAIL ] %s\n' "$1" >>"$CONSOLE"
 }
 
-[ -f "$BOOT_STATE" ] || exit 0
-[ "$(sed -n 's/^boot_level=//p' "$BOOT_STATE" | tail -n 1)" = ok ] || exit 0
-[ "$(sed -n 's/^mode=//p' "$BOOT_STATE" | tail -n 1)" = squashfs ] || exit 0
-SESSION=$(sed -n 's/^session=//p' "$BOOT_STATE" | tail -n 1)
-case "$SESSION" in '' | *[!0-9]*) exit 0 ;; esac
-
-if [ -z "$SESSIONS_DIR" ]; then
-    for CANDIDATE in \
-        /run/initramfs/memory/data/minios/changes \
-        /lib/live/mount/medium/minios/changes; do
-        [ -f "$CANDIDATE/session.conf" ] || continue
-        SESSIONS_DIR="$CANDIDATE"
-        break
-    done
+SCRIPT_PATH=$(/bin/readlink -f -- "$0") || exit 1
+BACKEND=
+for CANDIDATE in \
+    "${SCRIPT_PATH%/*}/../lib/minios_squashfs_session.py" \
+    "${SCRIPT_PATH%/*}/../lib/minios-tools/minios_squashfs_session.py" \
+    /usr/lib/minios-tools/minios_squashfs_session.py; do
+    [ -f "$CANDIDATE" ] || continue
+    BACKEND=$CANDIDATE
+    break
+done
+[ -n "$BACKEND" ] || { console_fail "SquashFS save helper not found."; exit 1; }
+if ! SELECTION=$(/usr/bin/python3 -I "$BACKEND" "$BOOT_STATE" "$SESSIONS_DIR" 2>&1); then
+    console_fail "Unable to identify the running SquashFS session."
+    [ -z "$SELECTION" ] || console_fail "$SELECTION"
+    exit 1
 fi
-[ -n "$SESSIONS_DIR" ] && [ -f "$SESSIONS_DIR/session.conf" ] || exit 1
-POLICY=$(sed -n "s/^session_policy\[$SESSION\]=//p" \
-    "$SESSIONS_DIR/session.conf" | tail -n 1)
-[ -n "$POLICY" ] || POLICY=manual
-[ "$POLICY" = shutdown ] || exit 0
+[ -n "$SELECTION" ] || exit 0
+SESSION=${SELECTION%% *}
 
 RAM_SESSION=false
-if [ -f "${BOOT_STATE%/*}/ram-origin" ]; then
+if [ "${SELECTION#* }" = ram ]; then
     RAM_SESSION=true
     if [ ! -x "$SESSION_COMMAND" ]; then
         console_step "RAM session save skipped: Session Manager backend is unavailable."

@@ -20,6 +20,7 @@ dpkg database from previous MiniOS builds are not supported.
 
 ### Module Management
 - **sb** - Activate, deactivate, and manage MiniOS bundles
+- **minios-data-path** - Print the effective MiniOS boot data directory
 - **dir2sb** - Convert directories to compressed .sb modules
 - **sb2dir** - Extract .sb modules to directories
 - **rmsbdir** - Refuse the retired unsafe module-directory removal operation

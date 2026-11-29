@@ -35,9 +35,10 @@ session-capture tools.
 
 * `next-boot [--json]`
   Lists the module composition selected by the current MiniOS boot rules. It
-  reads the effective MiniOS data tree and its `modules/` tree. When the external
-  store is mounted at `/run/initramfs/memory/perch`, its `minios/` system modules
-  and `minios/modules/` are included independently of persistence activation.
+   reads the effective MiniOS data tree and its `modules/` tree. When the store
+   at `/run/initramfs/memory/perch` is on a different block device from the
+   selected tree, its `minios/` system modules and `minios/modules/` are included
+   independently of persistence activation.
   The session directory is not used as a partition root. Current `bext`, `load`,
   and `noload` parameters are applied. Later
   sources replace an earlier module with the same basename before final layer

@@ -59,6 +59,11 @@ teardown() {
     [ "$status" -eq 0 ]
 }
 
+@test "common backend aborts if the active store changes during capture" {
+    run python3 "$BACKEND_CASE" store-changed
+    [ "$status" -eq 0 ]
+}
+
 @test "published session data is never rolled back after metadata failure" {
     run python3 "$BACKEND_CASE" metadata
     [ "$status" -eq 0 ]
@@ -66,6 +71,21 @@ teardown() {
 
 @test "SquashFS runtime authority rejects storage ownership fields" {
     run python3 "$BACKEND_CASE" runtime-state-dynblk-field
+    [ "$status" -eq 0 ]
+}
+
+@test "SquashFS resolves nested live and RAM trees but selects only the active store identity" {
+    run python3 "$BACKEND_CASE" selected-store
+    [ "$status" -eq 0 ]
+}
+
+@test "SquashFS detects the store filesystem through escaped mount paths" {
+    run python3 "$BACKEND_CASE" store-mount-escaping
+    [ "$status" -eq 0 ]
+}
+
+@test "live capture validates source authority without replacing mounted module bytes" {
+    run python3 "$BACKEND_CASE" mounted-attestation
     [ "$status" -eq 0 ]
 }
 
@@ -84,7 +104,11 @@ exit 0
 EOF
     chmod 755 "$WORK/bin/sync"
     TEST_PATH="$WORK/bin:$PATH"
-    printf '%s\n' 'boot_level=ok' 'mode=squashfs' 'session=1' >"$BOOT_STATE"
+    printf '%s\n' "boot_id=$(cat /proc/sys/kernel/random/boot_id)" \
+        'boot_level=ok' 'mode=squashfs' 'session=1' 'writable=1' \
+        "sessions_device=$(stat -c %d "$SESSIONS")" \
+        "sessions_inode=$(stat -c %i "$SESSIONS")" >"$BOOT_STATE"
+    chmod 600 "$BOOT_STATE"
     printf '%s\n' 'default=1' 'running=1' 'session_mode[1]=squashfs' \
         "session_policy[1]=$policy" >"$SESSIONS/session.conf"
     cat >"$SAVE_COMMAND" <<EOF
@@ -115,6 +139,21 @@ EOF
     grep -Fq 'Compressing session' "$CONSOLE"
     grep -Fq 'Verifying session' "$CONSOLE"
     grep -Fq '[\033[0;32mOK' "$CONSOLE" || grep -Fq 'saved.' "$CONSOLE"
+}
+
+@test "shutdown rejects a different session store with matching policy" {
+    shutdown_environment shutdown
+    wrong_store="$WORK/decoy changes"
+    mkdir -p "$wrong_store"
+    cp "$SESSIONS/session.conf" "$wrong_store/session.conf"
+    run env PATH="$TEST_PATH" MINIOS_SHUTDOWN_BOOT_STATE="$BOOT_STATE" \
+        MINIOS_SHUTDOWN_SESSIONS_DIR="$wrong_store" \
+        MINIOS_SHUTDOWN_MARKER="$MARKER" MINIOS_SHUTDOWN_SAVE_COMMAND="$SAVE_COMMAND" \
+        MINIOS_SHUTDOWN_CONSOLE="$CONSOLE" "$SHUTDOWN"
+    [ "$status" -ne 0 ]
+    [ ! -e "$CALLED" ]
+    [ ! -e "$MARKER" ]
+    grep -Fq 'Selected persistence storage changed or is unavailable' "$CONSOLE"
 }
 
 @test "shutdown helper surfaces backend failure details" {

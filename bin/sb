@@ -423,36 +423,30 @@ valid_minios_data_root() {
     return 1
 }
 
+run_data_path() {
+    local HELPER
+    HELPER=$(helper_path minios_data_path.py) || {
+        printf '%s\n' "MiniOS data path helper is unavailable." >&2
+        return 2
+    }
+    /usr/bin/python3 -I "$HELPER"
+}
+
 discover_data_root() {
-    local EXT FROM CANDIDATE TARGET
+    local EXT CANDIDATE TARGET STATUS
     EXT=$(bundle_extension)
 
-    if [ "$LIVE" = "/run/initramfs/memory" ]; then
-        if valid_minios_data_root "$LIVE/toram" "$EXT"; then
-            printf '%s\n' "$LIVE/toram"
-            return 0
-        fi
-        if [ -r /run/initramfs/var/log/from.log ]; then
-            FROM=$(tail -n 1 /run/initramfs/var/log/from.log 2>/dev/null || true)
-            if [ -n "$FROM" ]; then
-                CANDIDATE=$(readlink -m -- "$LIVE/data/$FROM" 2>/dev/null || true)
-                case "$CANDIDATE" in
-                "$LIVE"/*)
-                    if valid_minios_data_root "$CANDIDATE" "$EXT"; then
-                        printf '%s\n' "$CANDIDATE"
-                        return 0
-                    fi
-                    ;;
-                esac
-            fi
-        fi
-        for CANDIDATE in "$LIVE/data/minios" "$LIVE/iso/minios"; do
-            if valid_minios_data_root "$CANDIDATE" "$EXT"; then
-                printf '%s\n' "$CANDIDATE"
-                return 0
-            fi
-        done
-    elif [ "$LIVE" = "/lib/live/mount" ]; then
+    if CANDIDATE=$(run_data_path); then
+        valid_minios_data_root "$CANDIDATE" "$EXT" || return 1
+        printf '%s\n' "$CANDIDATE"
+        return 0
+    else
+        STATUS=$?
+        [ "$STATUS" -eq 1 ] || return "$STATUS"
+    fi
+    # In the native layout another mounted MiniOS tree is not boot authority.
+    [ "$LIVE" != "/run/initramfs/memory" ] || return 1
+    if [ "$LIVE" = "/lib/live/mount" ]; then
         CANDIDATE="$LIVE/medium/minios"
         if valid_minios_data_root "$CANDIDATE" "$EXT"; then
             printf '%s\n' "$CANDIDATE"
@@ -471,18 +465,26 @@ discover_data_root() {
     return 1
 }
 
-extra_data_root() {
-    local ROOT="$LIVE/perch"
-    findmnt -rn --mountpoint "$ROOT" >/dev/null 2>&1 || return 1
-    printf '%s\n' "$ROOT/minios"
+mount_block_device_id() {
+    local SOURCE DEVICE
+    SOURCE=$(findmnt -rn --nofsroot "$1" "$2" -o SOURCE 2>/dev/null) || return 1
+    case "$SOURCE" in /dev/*) ;; *) return 1 ;; esac
+    DEVICE=$(LC_ALL=C stat -Lc '%F:%t:%T' -- "$SOURCE" 2>/dev/null) || return 1
+    case "$DEVICE" in
+    "block special file:"*) printf '%s\n' "${DEVICE#block special file:}" ;;
+    *) return 1 ;;
+    esac
 }
 
-extra_modules_root() {
-    local ROOT
-    ROOT=$(extra_data_root) || return 1
-    ROOT="$ROOT/modules"
-    [ -d "$ROOT" ] || return 1
-    printf '%s\n' "$ROOT"
+extra_data_root() {
+    local ROOT="$LIVE/perch" PERCH_DEVICE DATA_DEVICE
+    # A second mount of the system partition can expose a sibling /minios,
+    # rather than the tree selected by from=. Compare block device identities
+    # so aliases of the same device do not count as separate storage.
+    PERCH_DEVICE=$(mount_block_device_id --mountpoint "$ROOT") || return 1
+    DATA_DEVICE=$(mount_block_device_id --target "$1") || return 1
+    [ "$PERCH_DEVICE" != "$DATA_DEVICE" ] || return 1
+    printf '%s\n' "$ROOT/minios"
 }
 
 storage_path_is_durable() {
@@ -515,7 +517,7 @@ storage_path_is_durable_writable() {
 
 next_boot_add_target() {
     local DATA="$1" EXTRA
-    EXTRA=$(extra_data_root 2>/dev/null || true)
+    EXTRA=$(extra_data_root "$DATA" 2>/dev/null || true)
     if [ -n "$EXTRA" ] && storage_path_is_durable_writable "${EXTRA%/minios}"; then
         printf '%s\n' "$EXTRA/modules"
         return 0
@@ -533,7 +535,7 @@ next_boot_candidates() {
     LOAD_FILTER=$(normalize_boot_filter "$(boot_arg_value load 2>/dev/null || true)")
     NOLOAD_FILTER=$(normalize_boot_filter "$(boot_arg_value noload 2>/dev/null || true)")
     storage_path_is_durable_writable "$DATA" && DATA_REMOVABLE=1
-    PERCHDATA=$(extra_data_root 2>/dev/null || true)
+    PERCHDATA=$(extra_data_root "$DATA" 2>/dev/null || true)
     if [ -n "$PERCHDATA" ] && storage_path_is_durable_writable "${PERCHDATA%/minios}"; then
         EXTRA_REMOVABLE=1
     fi
@@ -566,8 +568,8 @@ next_boot_candidates() {
         done < <(cd "$DATA" && find modules/ 2>/dev/null | sortmod_paths)
     fi
 
-    EXTRA=$(extra_modules_root "$DATA" 2>/dev/null || true)
-    if [ -n "$EXTRA" ]; then
+    EXTRA="${PERCHDATA:+$PERCHDATA/modules}"
+    if [ -n "$EXTRA" ] && [ -d "$EXTRA" ]; then
         while IFS= read -r SOURCE; do
             [ -f "$SOURCE" ] || continue
             module_name_matches "$SOURCE" "$EXT" || continue
@@ -588,7 +590,7 @@ next_boot_disabled_candidates() {
         done < <(find "$DATA/modules-disabled" 2>/dev/null | sortmod_paths)
     fi
 
-    EXTRA=$(extra_data_root 2>/dev/null || true)
+    EXTRA=$(extra_data_root "$DATA" 2>/dev/null || true)
     if [ -n "$EXTRA" ]; then
         DISABLED="$EXTRA/modules-disabled"
         REMOVABLE=0
@@ -1167,7 +1169,7 @@ fi
 
 if [ "$1" = "next-boot" ]; then
     require_bundle_layout
-    for required_command in find findmnt losetup python3 readlink sort; do
+    for required_command in find findmnt losetup python3 readlink sort stat; do
         command -v "$required_command" >/dev/null 2>&1 || die "Required command not found: $required_command"
     done
     if [ $# -eq 1 ]; then

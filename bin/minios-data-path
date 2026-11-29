@@ -1,0 +1,14 @@
+#!/bin/bash
+
+SCRIPT_PATH=$(/bin/readlink -f -- "$0") || exit 2
+for HELPER in \
+    "${SCRIPT_PATH%/*}/../lib/minios_data_path.py" \
+    "${SCRIPT_PATH%/*}/../lib/minios-tools/minios_data_path.py"; do
+    [ ! -f "$HELPER" ] || break
+done
+
+if [ ! -f "$HELPER" ]; then
+    printf '%s\n' "minios-data-path: runtime path helper is unavailable." >&2
+    exit 2
+fi
+exec /usr/bin/python3 -I "$HELPER" "$@"

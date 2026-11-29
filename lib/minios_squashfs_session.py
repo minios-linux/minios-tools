@@ -13,9 +13,14 @@ import re
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from datetime import datetime, timezone
+
+if __name__ == "__main__":
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from minios_live_paths import live_data_path
 
 SAVECHANGES_COMMAND = "/usr/bin/savechanges"
 RAM_WORK_PARENT = "/run/initramfs/memory"
@@ -23,6 +28,9 @@ BOOT_STATE_FILE = "/run/initramfs/minios-persistence/boot-state"
 BOOT_ID_FILE = "/proc/sys/kernel/random/boot_id"
 SESSION_PATHS = (
     "/run/initramfs/memory/data/minios/changes",
+    "/run/initramfs/memory/iso/minios/changes",
+    "/run/initramfs/memory/toram/changes",
+    "/run/initramfs/memory/perch/minios/changes",
     "/lib/live/mount/medium/minios/changes",
 )
 EXACT_STAGING_FILESYSTEMS = (
@@ -73,29 +81,57 @@ def _sync_directory(descriptor):
 class SquashfsSessionSaver:
     def __init__(self, sessions_dir=None, boot_state_file=BOOT_STATE_FILE,
                  boot_id_file=BOOT_ID_FILE, savechanges_command=SAVECHANGES_COMMAND):
-        self.sessions_dir = os.path.realpath(sessions_dir) if sessions_dir else self._find_sessions_dir()
+        self.sessions_dir = sessions_dir
+        self._explicit_sessions_dir = sessions_dir
         self.boot_state_file = boot_state_file
         self.boot_id_file = boot_id_file
         self.savechanges_command = savechanges_command
         self._lock_fd = None
 
-    @staticmethod
-    def _find_sessions_dir():
-        found = []
-        for path in SESSION_PATHS:
+    def _select_sessions_dir(self, state):
+        device = state.get("sessions_device", "")
+        inode = state.get("sessions_inode", "")
+        if not re.fullmatch(r"[0-9]+", device) or not re.fullmatch(r"[1-9][0-9]*", inode):
+            raise SquashfsSaveError("Persistence runtime state has no store identity")
+        identity = (device, inode)
+        if self._explicit_sessions_dir:
+            candidates = (self._explicit_sessions_dir,)
+        else:
             try:
-                metadata = os.stat(path, follow_symlinks=False)
-            except OSError:
-                continue
-            if stat.S_ISDIR(metadata.st_mode):
-                found.append(os.path.realpath(path))
-        unique = []
-        for path in found:
-            if path not in unique:
-                unique.append(path)
-        if len(unique) > 1:
-            raise SquashfsSaveError("Selected persistence storage is ambiguous")
-        return unique[0] if unique else None
+                source = live_data_path()
+            except ValueError as error:
+                raise SquashfsSaveError(str(error))
+            # The initramfs exposes the active store at DATA/changes even if
+            # it is a bind mount from a separate perch or the RAM-staged store.
+            if source:
+                candidates = (os.path.join(source, "changes"),)
+            else:
+                # /lib in the legacy live layout can be a usrmerge symlink.
+                # Resolve parent aliases, but still reject a symlinked store.
+                candidates = tuple(os.path.join(os.path.realpath(os.path.dirname(path)),
+                                                os.path.basename(path))
+                                   for path in SESSION_PATHS)
+        for path in candidates:
+            if self._store_matches(path, identity):
+                self.sessions_dir = path
+                return
+        raise SquashfsSaveError("Selected persistence storage changed or is unavailable")
+
+    @staticmethod
+    def _store_matches(path, identity):
+        if os.path.realpath(path) != path:
+            return False
+        try:
+            metadata = os.stat(path, follow_symlinks=False)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        return (stat.S_ISDIR(metadata.st_mode) and
+                (str(metadata.st_dev), str(metadata.st_ino)) == identity)
+
+    def _verify_selected_store(self, state):
+        if not self._store_matches(self.sessions_dir,
+                                   (state["sessions_device"], state["sessions_inode"])):
+            raise SquashfsSaveError("Selected persistence storage changed during save")
 
     @staticmethod
     def _tmpfs_covers(path, mountinfo):
@@ -156,13 +192,18 @@ class SquashfsSessionSaver:
         return candidate
 
     @contextlib.contextmanager
-    def _mutation_lock(self):
+    def _mutation_lock(self, state):
         if not self.sessions_dir:
             raise SquashfsSaveError("Sessions directory not found")
-        lock_path = os.path.join(self.sessions_dir, ".session.lock")
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(lock_path, flags, 0o600)
+        directory_fd = os.open(self.sessions_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        descriptor = None
         try:
+            store = os.fstat(directory_fd)
+            if (str(store.st_dev), str(store.st_ino)) != (
+                    state["sessions_device"], state["sessions_inode"]):
+                raise SquashfsSaveError("Selected persistence storage changed during save")
+            flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
+            descriptor = os.open(".session.lock", flags, 0o600, dir_fd=directory_fd)
             metadata = os.fstat(descriptor)
             if (not stat.S_ISREG(metadata.st_mode) or
                     metadata.st_uid != os.geteuid() or metadata.st_nlink != 1):
@@ -174,9 +215,10 @@ class SquashfsSessionSaver:
         finally:
             self._lock_fd = None
             try:
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                if descriptor is not None:
+                    os.close(descriptor)
             finally:
-                os.close(descriptor)
+                os.close(directory_fd)
 
     def _read_metadata(self):
         if not self.sessions_dir:
@@ -184,10 +226,13 @@ class SquashfsSessionSaver:
         conf_path = os.path.join(self.sessions_dir, "session.conf")
         metadata = {"default": None, "sessions": {}}
         try:
-            stream = open(conf_path, "r", encoding="utf-8")
+            descriptor = os.open(conf_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            stream = os.fdopen(descriptor, "r", encoding="utf-8")
         except OSError as error:
             raise SquashfsSaveError("Session metadata is unavailable: {}".format(error))
         with stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise SquashfsSaveError("Session metadata is not a regular file")
             for raw_line in stream:
                 line = raw_line.rstrip("\n")
                 if not line:
@@ -278,36 +323,63 @@ class SquashfsSessionSaver:
             raise SquashfsSaveError("Running boot identity is invalid")
         return value
 
-    def _read_boot_state(self):
+    def _read_boot_state(self, allow_missing=False):
         try:
-            metadata = os.stat(self.boot_state_file, follow_symlinks=False)
+            descriptor = os.open(self.boot_state_file,
+                                 os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError as error:
+            if allow_missing and isinstance(error, FileNotFoundError):
+                return None
             raise SquashfsSaveError("Persistence runtime state is unavailable: {}".format(error))
-        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid() or
-                metadata.st_nlink != 1 or stat.S_IMODE(metadata.st_mode) & 0o022):
-            raise SquashfsSaveError("Persistence runtime state is not trusted")
         allowed = {
             "boot_id", "boot_level", "mode", "session", "durable", "writable",
             "sessions_device", "sessions_inode", "active_generation", "dynblk_device",
             "encryption", "crypt_mapper", "loop_device",
         }
         state = {}
-        with open(self.boot_state_file, "r", encoding="utf-8") as stream:
-            for raw_line in stream:
-                line = raw_line.rstrip("\n")
-                if not line or "\r" in line or "=" not in line:
-                    raise SquashfsSaveError("Persistence runtime state is malformed")
-                key, value = line.split("=", 1)
-                if key not in allowed or key in state:
-                    raise SquashfsSaveError("Persistence runtime state is malformed")
-                state[key] = value
+        with os.fdopen(descriptor, "rb") as stream:
+            metadata = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid() or
+                    metadata.st_nlink != 1 or stat.S_IMODE(metadata.st_mode) & 0o022):
+                raise SquashfsSaveError("Persistence runtime state is not trusted")
+            payload = stream.read(4097)
+        if len(payload) > 4096 or b"\r" in payload or b"\0" in payload:
+            raise SquashfsSaveError("Persistence runtime state is malformed")
+        if payload.endswith(b"\n"):
+            payload = payload[:-1]
+        try:
+            text = payload.decode("ascii")
+        except UnicodeError as error:
+            raise SquashfsSaveError("Persistence runtime state is malformed") from error
+        for line in text.split("\n"):
+            key, delimiter, value = line.partition("=")
+            if not delimiter or key not in allowed or key in state:
+                raise SquashfsSaveError("Persistence runtime state is malformed")
+            state[key] = value
         return state
+
+    def shutdown_selection(self):
+        state = self._read_boot_state(allow_missing=True)
+        if not state or state.get("boot_level") != "ok" or state.get("mode") != "squashfs":
+            return None
+        session_id = _validate_session_id(state.get("session"))
+        if state.get("boot_id") != self._current_boot_id() or state.get("writable") != "1":
+            raise SquashfsSaveError("The requested SquashFS session is not active in this boot")
+        self._select_sessions_dir(state)
+        metadata = self._read_metadata()
+        session = metadata["sessions"].get(session_id, {})
+        if (metadata.get("running") != session_id or session.get("mode") != "squashfs" or
+                session.get("policy", "manual") != "shutdown"):
+            return None
+        ram_origin = os.path.join(os.path.dirname(self.boot_state_file), "ram-origin")
+        ram_session = os.path.isfile(ram_origin)
+        return session_id, "ram" if ram_session else "disk"
 
     def _detect_filesystem(self):
         target = os.path.realpath(self.sessions_dir)
         best = None
         try:
-            stream = open("/proc/self/mountinfo", "r", encoding="utf-8")
+            stream = open("/proc/self/mountinfo", "r", encoding="utf-8", errors="surrogateescape")
         except OSError as error:
             raise SquashfsSaveError("Filesystem information is unavailable: {}".format(error))
         with stream:
@@ -317,7 +389,8 @@ class SquashfsSessionSaver:
                     separator = fields.index("-")
                 except ValueError:
                     continue
-                mount_point = fields[4].replace("\\040", " ")
+                mount_point = re.sub(r"\\(040|011|012|134)",
+                                     lambda match: chr(int(match.group(1), 8)), fields[4])
                 if target == mount_point or target.startswith(mount_point.rstrip("/") + "/"):
                     if best is None or len(mount_point) > len(best[0]):
                         best = (mount_point, fields, separator)
@@ -354,20 +427,7 @@ class SquashfsSessionSaver:
             raise SquashfsSaveError(
                 "The requested SquashFS session is not active in this boot")
 
-        selected = os.stat(self.sessions_dir, follow_symlinks=False)
-        aliases = []
-        for path in SESSION_PATHS:
-            try:
-                candidate = os.stat(path, follow_symlinks=False)
-            except OSError:
-                continue
-            aliases.append((candidate.st_dev, candidate.st_ino))
-        identity = (selected.st_dev, selected.st_ino)
-        if identity not in aliases or any(item != identity for item in aliases):
-            raise SquashfsSaveError("Selected persistence storage is ambiguous")
-        if (state.get("sessions_device") != str(selected.st_dev) or
-                state.get("sessions_inode") != str(selected.st_ino)):
-            raise SquashfsSaveError("Selected persistence storage changed after activation")
+        self._select_sessions_dir(state)
         self._detect_filesystem()
         return state
 
@@ -585,7 +645,6 @@ class SquashfsSessionSaver:
 
     def save(self, session_id, finalize_shutdown=False, progress_callback=None):
         session_id = _validate_session_id(session_id)
-        session_path = self._session_path(session_id)
         new_name = ".changes.sb.new-{}".format(os.urandom(16).hex())
         current_name = "changes.sb"
         result = None
@@ -593,7 +652,10 @@ class SquashfsSessionSaver:
         published = False
         directory_fd = -1
         try:
-            with self._mutation_lock():
+            runtime_state = self._validate_runtime(session_id)
+            session_path = self._session_path(session_id)
+            with self._mutation_lock(runtime_state):
+                self._verify_selected_store(runtime_state)
                 metadata = self._read_metadata()
                 session_data = metadata.get("sessions", {}).get(session_id)
                 if session_data is None:
@@ -605,8 +667,6 @@ class SquashfsSessionSaver:
                 if finalize_shutdown and session_data.get("policy", "manual") != "shutdown":
                     raise SquashfsSaveError(
                         "Session {} is not configured for shutdown saving".format(session_id))
-                runtime_state = self._validate_runtime(session_id)
-
                 directory_fd = os.open(
                     session_path, os.O_RDONLY | os.O_DIRECTORY |
                     getattr(os, "O_NOFOLLOW", 0))
@@ -649,6 +709,7 @@ class SquashfsSessionSaver:
                 result_identity = self._validate_capture(directory_fd, new_name, result)
                 capture_validated = True
                 _sync_directory(directory_fd)
+                self._verify_selected_store(runtime_state)
 
                 try:
                     current = os.stat(current_name, dir_fd=directory_fd,
@@ -736,3 +797,16 @@ class SquashfsSessionSaver:
         finally:
             if directory_fd >= 0:
                 os.close(directory_fd)
+
+
+if __name__ == "__main__":
+    # Internal read-only entry point for the shutdown script. Keep the policy
+    # lookup and disk save on the same boot-state and store resolution rules.
+    try:
+        selection = SquashfsSessionSaver(
+            boot_state_file=sys.argv[1], sessions_dir=sys.argv[2] or None).shutdown_selection()
+    except (SquashfsSaveError, OSError, UnicodeError) as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)
+    if selection:
+        print("{} {}".format(*selection))
