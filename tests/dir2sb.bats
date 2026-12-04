@@ -26,6 +26,143 @@ setup() {
     [ ! -e "$OUT/old-format.sb" ]
 }
 
+@test "format-preserving repack validates provenance and ignores live inventory only for known formats" {
+    local lib="$BATS_TEST_DIRNAME/../lib"
+    local tool=${MINIOS_DPKG_STATE_TEST_TOOL:-$(command -v minios-dpkg-state)}
+    python3 -IB - "$lib" "$SRC" "$tool" <<'PY'
+import contextlib
+import io
+import json
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+import minios_convert_engine as engine
+from minios_package_state import PackageStateError
+
+root = Path(sys.argv[2])
+db = root / "var/lib/dpkg"
+db.mkdir(parents=True)
+status = db / "status"
+status.write_text("Package: example\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1\n\n")
+record = root / engine.MODULE_ORIGIN_FILE
+origin = {"product": "minios-extracted-module", "schema_version": 1,
+          "ownership_preserved": True, "source_sha256": "a" * 64}
+
+def check():
+    with contextlib.redirect_stdout(io.StringIO()) as result:
+        engine.command_check_directory_package_state([str(root)])
+    return result.getvalue().strip()
+
+def fails_with(message):
+    try:
+        check()
+    except (engine.EngineError, PackageStateError) as error:
+        assert message in str(error), error
+    else:
+        raise AssertionError("invalid source accepted")
+
+# A record without the new field still requires the live-base check.
+with patch.object(engine, "running_package_format", return_value="none") as live:
+    fails_with("without a legacy MiniOS base")
+    record.write_text(json.dumps(origin))
+    record.chmod(0o644)
+    fails_with("without a legacy MiniOS base")
+    assert live.call_count == 2
+with patch.object(engine, "running_package_format", return_value="legacy"):
+    assert check() == ""
+
+with patch.object(engine, "running_package_format", side_effect=AssertionError("consulted live root")):
+    origin["package_state_format"] = "legacy"
+    record.write_text(json.dumps(origin))
+    with patch.object(engine, "require_state_tool", side_effect=AssertionError("used converter for legacy")):
+        assert check() == "legacy"
+    record.chmod(0o666)
+    fails_with("untrusted")
+    record.chmod(0o644)
+    origin["package_state_format"] = "none"
+    record.write_text(json.dumps(origin))
+    fails_with("differs from the original module")
+
+    subprocess.check_call([sys.argv[3], "split", "/dev/null", str(status), str(db / "status.d")])
+    status.unlink()
+    origin["package_state_format"] = "format-1"
+    record.write_text(json.dumps(origin))
+    with patch.object(engine, "require_state_tool", return_value=sys.argv[3]):
+        assert check() == "format-1"
+        next((db / "status.d/records").iterdir()).write_text("malformed record\n")
+        fails_with("Invalid module package state")
+PY
+}
+
+@test "staged archive must preserve the format even if the source tree changes during compression" {
+    require_real_tools
+    local workspace="$OUT/repack-workspace" identity device inode
+    mkdir -m 0700 "$workspace"
+    mkdir -p "$SRC/var/lib/dpkg"
+    printf 'Package: legacy\nVersion: 1\n\n' >"$SRC/var/lib/dpkg/status"
+    printf 'minios-cumulative-status 1\n' >"$SRC/var/lib/dpkg/.minios-cumulative-status"
+    mksquashfs "$SRC" "$workspace/module" -comp gzip -noappend -no-progress >/dev/null
+    identity=$(stat -Lc '%d %i' "$workspace")
+    IFS=' ' read -r device inode <<<"$identity"
+    local helper="$BATS_TEST_DIRNAME/../lib/minios_convert_engine.py"
+    local unsquashfs
+    unsquashfs=$(command -v unsquashfs)
+
+    run python3 -IB "$helper" publish-file "$OUT" repack-workspace "$device" "$inode" \
+        module repacked.sb gzip "" 0 --package-format none "$unsquashfs"
+    [ "$status" -eq 5 ]
+    [[ $output == *'format differs from the original module'* ]]
+    [ ! -e "$OUT/repacked.sb" ]
+    [ -f "$workspace/module" ]
+
+    run python3 -IB "$helper" publish-file "$OUT" repack-workspace "$device" "$inode" \
+        module repacked.sb gzip "" 0 --package-format legacy "$unsquashfs"
+    [ "$status" -eq 0 ]
+    local marker=var/lib/dpkg/.minios-cumulative-status
+    run "$unsquashfs" -no-xattrs -d "$OUT/repacked-marker" "$OUT/repacked.sb" "$marker"
+    [ "$status" -eq 0 ]
+    cmp "$SRC/$marker" "$OUT/repacked-marker/$marker"
+
+    local format1="$TEST_ROOT/format-1 tree" record tool
+    local db="$format1/var/lib/dpkg"
+    mkdir -p "$db"
+    tool=${MINIOS_DPKG_STATE_TEST_TOOL:-$(command -v minios-dpkg-state)}
+    printf 'Package: example\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1\n\n' \
+        >"$TEST_ROOT/status"
+    "$tool" split /dev/null "$TEST_ROOT/status" "$db/status.d"
+    mkdir -m 0700 "$workspace"
+    mksquashfs "$format1" "$workspace/module" -comp gzip -noappend -no-progress >/dev/null
+    identity=$(stat -Lc '%d %i' "$workspace")
+    IFS=' ' read -r device inode <<<"$identity"
+    run python3 -IB "$helper" publish-file "$OUT" repack-workspace "$device" "$inode" \
+        module valid-format1.sb gzip "" 0 --package-format format-1 "$unsquashfs"
+    if [[ $status -ne 0 ]]; then
+        printf 'Valid format-1 archive was rejected (exit %s):\n%s\n' "$status" "$output" >&2
+        return 1
+    fi
+    [ -f "$OUT/valid-format1.sb" ]
+
+    record=$(find "$db/status.d/records" -type f -print -quit)
+    printf 'malformed record\n' >"$record"
+    mkdir -m 0700 "$workspace"
+    mksquashfs "$format1" "$workspace/module" -comp gzip -noappend -no-progress >/dev/null
+    identity=$(stat -Lc '%d %i' "$workspace")
+    IFS=' ' read -r device inode <<<"$identity"
+
+    run python3 -IB "$helper" publish-file "$OUT" repack-workspace "$device" "$inode" \
+        module invalid.sb gzip "" 0 --package-format format-1 "$unsquashfs"
+    if [[ $status -ne 3 || $output != *'minios-dpkg-state: invalid field in '* ||
+          $output != *'invalid format-1 module package state'* ]]; then
+        printf 'Expected rejection of the malformed package record (exit 3); got exit %s:\n%s\n' \
+            "$status" "$output" >&2
+        return 1
+    fi
+    [ ! -e "$OUT/invalid.sb" ]
+}
+
 write_file() {
     local path=$1
     shift
@@ -50,9 +187,195 @@ run_real() {
 # --- argument and validation surface -------------------------------------
 
 @test "missing operands print usage and fail" {
-    run_stub "$SRC"
+    run_stub
     [ "$status" -eq 1 ]
     [[ $output == *Usage:* ]]
+}
+
+@test "one-argument creation appends the bundle extension to an ordinary directory" {
+    local source="$TEST_ROOT/selected directory"
+    write_file "$source/keep.txt" keep
+    run_stub "$source///"
+    [ "$status" -eq 0 ]
+    [ -f "$source.sb" ]
+    [ "$(cat "$source/keep.txt")" = keep ]
+    [ "$(cat "$STATE/tree/keep.txt")" = keep ]
+    run_stub --bext bundle "$source"
+    [ "$status" -eq 0 ]
+    [ -f "$source.bundle" ]
+}
+
+@test "a Thunar .sb directory requires root for in-place creation" {
+    (( EUID != 0 )) || skip 'requires an unprivileged user'
+    local source="$TEST_ROOT/selected directory.sb"
+    write_file "$source/keep.txt" keep
+    run_stub "$source"
+    [ "$status" -eq 1 ]
+    [[ $output == *"In-place conversion requires root"* ]]
+    [ "$(cat "$source/keep.txt")" = keep ]
+    [ ! -e "$source.sb" ]
+}
+
+@test "in-place creation failure leaves the original directory at its original path" {
+    (( EUID == 0 )) || skip 'requires root for in-place conversion'
+    local source="$TEST_ROOT/module.sb"
+    write_file "$source/keep.txt" keep
+    chmod 0755 "$source"
+    MKSQUASHFS_INVALID_OUTPUT=true run_stub "$source"
+    [ "$status" -eq 5 ]
+    [[ $output == *"failed SquashFS validation"* ]]
+    [ "$(cat "$source/keep.txt")" = keep ]
+    [ -z "$(find "$TEST_ROOT" -maxdepth 1 -name '.dir2sb.*')" ]
+}
+
+@test "real tools extract edit and recreate the same .sb path for Thunar" {
+    (( EUID == 0 )) || skip 'requires root for in-place conversion'
+    require_real_tools
+    local source="$OUT/module with spaces.sb"
+    write_file "$SRC/document" original
+    mkdir -m0755 "$SRC/nested"
+    ln "$SRC/document" "$SRC/nested/hardlink"
+    ln -s "$OUT/outside" "$SRC/nested/symlink"
+    write_file "$OUT/outside" outside
+    chmod 0755 "$SRC"
+    chmod 0640 "$SRC/document"
+    run_real --comp gzip "$SRC" "$source"
+    [ "$status" -eq 0 ]
+
+    [[ -f $source && $source == *.sb ]]
+    run "$SB2DIR" "$source"
+    [ "$status" -eq 0 ]
+    [[ -d $source && $source == *.sb ]]
+    [ -z "$(find "$OUT" -maxdepth 1 -name '.sb2dir.*')" ]
+    printf 'edited\n' >"$source/document"
+    run_real --comp gzip "$source"
+    [ "$status" -eq 0 ]
+    [ -f "$source" ]
+    [ ! -e "$source.sb" ]
+
+    run unsquashfs -d "$OUT/verified" "$source"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$OUT/verified/document")" = edited ]
+    [ "$(stat -c %a "$OUT/verified/document")" = 640 ]
+    [ "$(stat -c %i "$OUT/verified/document")" = "$(stat -c %i "$OUT/verified/nested/hardlink")" ]
+    [ "$(readlink "$OUT/verified/nested/symlink")" = "$OUT/outside" ]
+    [ "$(cat "$OUT/outside")" = outside ]
+    [ ! -e "$OUT/verified/.minios-module-origin.json" ]
+    [ -z "$(find "$OUT" -maxdepth 1 -name '.dir2sb.*')" ]
+}
+
+@test "in-place conversion retains the complete backup when a subdirectory is shared" {
+    (( EUID == 0 )) || skip 'requires root for in-place conversion'
+    require_real_tools
+    local source="$OUT/shared.sb"
+    write_file "$source/unchanged" original
+    write_file "$source/shared/file" shared
+    chmod 0755 "$source"
+    chmod 0775 "$source/shared"
+    run_real --comp gzip "$source"
+    [ "$status" -eq 0 ]
+    [ -f "$source" ]
+    [[ $output == *"cleanup stopped"* && $output == *"directory writable by other users"* ]]
+    local backup=("$OUT"/.dir2sb.*/module)
+    [ "$(cat "${backup[0]}/unchanged")" = original ]
+    [ "$(cat "${backup[0]}/shared/file")" = shared ]
+}
+
+@test "in-place exchange restores the original on a post-exchange sync failure" {
+    local engine="$BATS_TEST_DIRNAME/../lib/minios_convert_engine.py"
+    run env ENGINE="$engine" PARENT="$OUT" python3 -c '
+import errno
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.environ["ENGINE"]))
+import minios_convert_engine as engine
+from unittest import mock
+
+parent = os.environ["PARENT"]
+os.mkdir(os.path.join(parent, "archive.sb"), 0o755)
+with open(os.path.join(parent, "archive.sb", "edit"), "wb") as stream:
+    stream.write(b"editable original")
+workspace = os.path.join(parent, "workspace")
+os.mkdir(workspace, 0o700)
+with open(os.path.join(workspace, "module"), "wb") as stream:
+    stream.write(b"staged result")
+
+parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+work_fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY)
+source_fd = os.open(b"archive.sb", os.O_RDONLY | os.O_DIRECTORY, dir_fd=parent_fd)
+identity = engine.entry_identity(work_fd, b"module")
+snapshot = engine.snapshot_original(source_fd, True)[0]
+with mock.patch.object(engine, "fsync_directory",
+                       side_effect=[None, None, OSError(errno.EIO, "sync"), None, None]):
+    try:
+        engine.publish_in_place(parent_fd, b"archive.sb", b"workspace", work_fd,
+                                b"module", identity, source_fd, True, snapshot)
+    except OSError as error:
+        assert error.errno == errno.EIO
+    else:
+        raise AssertionError("in-place publication unexpectedly succeeded")
+assert open(os.path.join(parent, "archive.sb", "edit"), "rb").read() == b"editable original"
+assert open(os.path.join(workspace, "module"), "rb").read() == b"staged result"
+assert not os.path.lexists(os.path.join(workspace, engine.KEEP_WORKSPACE))
+'
+    [ "$status" -eq 0 ]
+}
+
+@test "in-place cleanup keeps the whole original if an entry changed during conversion" {
+    local engine="$BATS_TEST_DIRNAME/../lib/minios_convert_engine.py"
+    run env ENGINE="$engine" PARENT="$OUT" python3 -c '
+import os
+from pathlib import Path
+import sys
+sys.path.insert(0, os.path.dirname(os.environ["ENGINE"]))
+import minios_convert_engine as engine
+
+parent = Path(os.environ["PARENT"])
+archive = parent / "archive.sb"
+archive.mkdir(mode=0o755)
+entry = archive / "document"
+entry.write_text("before")
+(archive / "unchanged").write_text("keep")
+workspace = parent / "workspace"
+workspace.mkdir(mode=0o700)
+staged = workspace / "module"
+staged.write_text("verified result")
+
+parent_fd = os.open(str(parent), os.O_RDONLY | os.O_DIRECTORY)
+work_fd = os.open(str(workspace), os.O_RDONLY | os.O_DIRECTORY)
+source_fd = os.open(str(archive), os.O_RDONLY | os.O_DIRECTORY)
+identity = engine.entry_identity(work_fd, b"module")
+snapshot = engine.snapshot_original(source_fd, True)[0]
+replacement = archive / "replacement"
+replacement.write_text("edited during conversion")
+replacement.replace(entry)
+engine.publish_in_place(parent_fd, b"archive.sb", b"workspace", work_fd,
+                        b"module", identity, source_fd, True, snapshot)
+assert archive.read_text() == "verified result"
+assert (staged / "document").read_text() == "edited during conversion"
+assert (staged / "unchanged").read_text() == "keep"
+assert (workspace / engine.KEEP_WORKSPACE).is_file()
+'
+    [ "$status" -eq 0 ]
+    [[ $output == *"original changed during conversion"* ]]
+}
+
+@test "one-argument creation refuses an occupied default target" {
+    write_file "$SRC/keep.txt" keep
+    ln -s "$TEST_ROOT/missing" "$SRC.sb"
+    run_stub "$SRC"
+    [ "$status" -eq 4 ]
+    [ "$(readlink "$SRC.sb")" = "$TEST_ROOT/missing" ]
+    [ "$(cat "$SRC/keep.txt")" = keep ]
+}
+
+@test "json creation still requires an explicit target and writes no stdout on usage errors" {
+    local result=0
+    "$DIR2SB" --json "$SRC" >"$OUT/stdout" 2>"$OUT/stderr" || result=$?
+    [ "$result" -eq 1 ]
+    [ ! -s "$OUT/stdout" ]
+    grep -q 'Usage:' "$OUT/stderr"
+    [ ! -e "$SRC.sb" ]
 }
 
 @test "unknown option is rejected" {

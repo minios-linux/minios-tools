@@ -47,6 +47,29 @@ setup() {
     done
 }
 
+@test "build wrappers retain legacy dpkg status and reject mixed selected lowers" {
+    local helper="$BATS_TEST_DIRNAME/../lib/minios_convert_engine.py"
+    local root="$BATS_TEST_TMPDIR/build root" legacy="$BATS_TEST_TMPDIR/legacy"
+    local format1="$BATS_TEST_TMPDIR/format1" neutral="$BATS_TEST_TMPDIR/neutral"
+    local tool
+    for tool in apt2sb script2sb chroot2sb; do
+        grep -Fq 'run_convert_engine prepare-package-state "$UNION" "$LOWERS"' "$BIN/$tool"
+    done
+    mkdir -p "$root/var/lib/dpkg" "$legacy/var/lib/dpkg" "$format1/var/lib/dpkg/status.d" "$neutral"
+    printf 'Package: legacy\nVersion: 1\n\n' >"$legacy/var/lib/dpkg/status"
+    cp "$legacy/var/lib/dpkg/status" "$root/var/lib/dpkg/status"
+
+    run python3 -I "$helper" prepare-package-state "$root" "$neutral=ro:$legacy=ro"
+    [ "$status" -eq 0 ]
+    cmp "$root/var/lib/dpkg/status" "$legacy/var/lib/dpkg/status"
+    [ ! -e "$root/var/lib/dpkg/.minios-build" ]
+
+    run python3 -I "$helper" prepare-package-state "$root" "$format1:$legacy"
+    [ "$status" -ne 0 ]
+    [[ $output == *'mixed legacy and format-1'* ]]
+    cmp "$root/var/lib/dpkg/status" "$legacy/var/lib/dpkg/status"
+}
+
 @test "build wrappers stop processes rooted in their private chroot before teardown" {
     local tool
     for tool in apt2sb script2sb chroot2sb; do
@@ -310,6 +333,7 @@ setup() {
     cp "$BIN/sb" "$BIN/sb2dir" "$BIN/dir2sb" "$root/usr/bin/"
     cp "$BATS_TEST_DIRNAME/../lib/minios_protocol.py" \
        "$BATS_TEST_DIRNAME/../lib/minios_convert_engine.py" \
+       "$BATS_TEST_DIRNAME/../lib/minios_package_state.py" \
        "$root/usr/lib/minios-tools/"
     run "$root/usr/bin/sb" inspect "$root/example.sb" --json
     [ "$status" -eq 0 ]

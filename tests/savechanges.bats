@@ -172,6 +172,48 @@ assert_output_contains() {
     [ "$(find "$OUTPUT_DIR" -maxdepth 1 -name 'savechanges.*' | wc -l)" -eq 0 ]
 }
 
+@test "module capture preserves legacy status without a baseline and rejects mixed bases" {
+    local legacy="$TEST_ROOT/bundles/00-core.sb"
+    local format1="$TEST_ROOT/bundles/01-apps.sb"
+    local target="$OUTPUT_DIR/legacy.sb" state="$TEST_ROOT/legacy-capture"
+    write_file "$legacy/var/lib/dpkg/status" 'Package: legacy'
+    write_file "$legacy/var/lib/dpkg/.minios-cumulative-status" 'minios-cumulative-status 1'
+    write_file "$CHANGES/var/lib/dpkg/status" 'Package: extra'
+    write_file "$CHANGES/var/lib/dpkg/status-old" 'Package: previous'
+    cp "$legacy/var/lib/dpkg/.minios-cumulative-status" "$CHANGES/var/lib/dpkg/"
+    write_file "$TEST_TOOLS/unavailable-state-tool" unusable
+    export MINIOS_TOOLS_TEST_DPKG_STATE="$TEST_TOOLS/unavailable-state-tool"
+    SAVECHANGES_TEST_UNION=aufs \
+        SAVECHANGES_TEST_LOWER_BRANCHES="${legacy// /\\040}=rr+wh" \
+        run_module "$target" "$state" --profile clean
+    [ "$status" -eq 0 ]
+    cmp "$CHANGES/var/lib/dpkg/status" "$state/tree/var/lib/dpkg/status"
+    [ ! -e "$state/tree/var/lib/dpkg/status-old" ]
+    [ ! -e "$state/tree/var/lib/dpkg/status.d" ]
+    [ ! -e "$state/tree/var/lib/dpkg/.minios-cumulative-status" ]
+
+    mkdir -p "$format1/var/lib/dpkg/status.d"
+    target="$OUTPUT_DIR/mixed.sb"
+    SAVECHANGES_TEST_UNION=aufs \
+        SAVECHANGES_TEST_LOWER_BRANCHES="${format1// /\\040}=rr+wh:${legacy// /\\040}=rr+wh" \
+        run_module "$target" "$TEST_ROOT/mixed-capture"
+    [ "$status" -ne 0 ]
+    assert_output_contains 'mixed legacy and format-1'
+    [ ! -e "$target" ]
+}
+
+@test "format-1 capture explains a missing state tool without publishing a legacy module" {
+    local target="$OUTPUT_DIR/format1.sb"
+    write_file "$CHANGES/var/lib/dpkg/status" 'Package: extra'
+    write_file "$CHANGES/var/lib/dpkg/.minios-build/status.base" ''
+    write_file "$TEST_TOOLS/unavailable-state-tool" unusable
+    export MINIOS_TOOLS_TEST_DPKG_STATE="$TEST_TOOLS/unavailable-state-tool"
+    run_module "$target" "$TEST_ROOT/format1-capture"
+    [ "$status" -ne 0 ]
+    assert_output_contains 'format-1 package modules require minios-dpkg-state'
+    [ ! -e "$target" ]
+}
+
 @test "lz4 compression is accepted and passed to mksquashfs" {
     write_file "$CHANGES/usr/share/lz4-test.txt" value
     target="$OUTPUT_DIR/lz4.sb"
@@ -635,6 +677,29 @@ assert_output_contains() {
     run python3 -I -c 'import json,sys; value=json.load(open(sys.argv[1])); assert value["union_backend"] == "aufs"' \
         "$OUTPUT_DIR/aufs-sysfs.json"
     [ "$status" -eq 0 ]
+}
+
+@test "AUFS with only si fails closed without sysfs or a branch inventory" {
+    printf '24 1 0:1 / / rw - aufs aufs rw,si=1,xino=/.xino,udba=reval\n' >"$TEST_MOUNTINFO"
+    printf '%s\n' 'BOOT_IMAGE=/minios/boot/vmlinuz union=aufs' >"$TEST_CMDLINE"
+    target="$OUTPUT_DIR/aufs-no-inventory.json"
+
+    run env \
+        PATH="$STUBS:$SYSTEM_PATH" \
+        TMPDIR="$TMP_ROOT" \
+        MINIOS_TOOLS_TEST_ALLOW_NON_ROOT=1 \
+        MINIOS_TOOLS_TEST_ROOT="$TEST_ROOT" \
+        MINIOS_TOOLS_TEST_MOUNTINFO="$TEST_MOUNTINFO" \
+        MINIOS_TOOLS_TEST_CMDLINE="$TEST_CMDLINE" \
+        MINIOS_TOOLS_TEST_BOOT_ID="$TEST_BOOT_ID" \
+        MINIOS_TOOLS_TEST_AUFS_SYSFS="$TEST_AUFS_SYSFS" \
+        NO_COLOR=1 \
+        "$SAVECHANGES" --inventory-json "$target" "$CHANGES"
+
+    [ "$status" -ne 0 ]
+    assert_output_contains 'only a session ID'
+    assert_output_contains 'neither AUFS sysfs nor an initramfs branch inventory'
+    [ ! -e "$target" ]
 }
 
 @test "aufs-ng branch inventory replaces unavailable AUFS sysfs" {

@@ -649,7 +649,7 @@ prepare_lifecycle_session() {
         mkdir -p -- "$TMP/work"
         mount -t overlay -o "lowerdir=$LOWERS,upperdir=$CHANGES,workdir=$TMP/work" overlay "$UNION"
     fi
-    minios-dpkg-state prepare-lowers "$UNION" "$LOWERS"
+    run_convert_engine prepare-package-state "$UNION" "$LOWERS"
     for dir in boot dev proc sys tmp media mnt run; do
         mkdir -p -- "$UNION/$dir"
     done
@@ -923,7 +923,7 @@ else
     mount -t overlay -o "lowerdir=$LOWERS,upperdir=$CHANGES,workdir=$TMP/work" overlay "$UNION"
 fi
 
-minios-dpkg-state prepare-lowers "$UNION" "$LOWERS"
+run_convert_engine prepare-package-state "$UNION" "$LOWERS"
 
 for dir in boot dev proc sys tmp media mnt run; do
     mkdir -p -- "$UNION/$dir"

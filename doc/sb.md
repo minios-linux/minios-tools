@@ -24,6 +24,9 @@ session-capture tools.
   panel and its plugin processes before removing the AUFS branch, then restores
   the panel in the same user session. This releases application-menu watches
   that can otherwise keep files in the module busy.
+  On MiniOS 5 bases, simple mode leaves dpkg status to the root union; a writable
+  status file continues to take precedence over module status. Merged mode
+  uses the installed MiniOS Live Config merger.
 
 * `list [--json]`
   Lists the bundles that actually compose the running AUFS or OverlayFS root,
@@ -52,18 +55,28 @@ session-capture tools.
   `modules/` directory is used only when it is itself durable and writable.
   The module must match the current `bext`, `load`, and `noload` rules. Copying
   is staged under a non-module name, validated, fsynced, and atomically
-  published without replacing an existing module. Requires root.
+  published without replacing an existing module. The package-state format
+  must match the next-boot chain. Format-1 validation extracts only dpkg
+  package metadata from the staged archive. Requires root.
 
 * `next-boot disable NAME [--json]`
   Atomically moves the selected user module from `modules/` to the sibling
   `modules-disabled/` store. The file is preserved but excluded from future
   boots. Base modules and modules on read-only or volatile sources are refused.
+  The resulting selection must have compatible package-state formats. If
+  the moved module overrode a lower-priority module with the same name, that
+  module is included in the check when selected by the boot filters.
   `next-boot remove` is retained as an alias with the same safe behavior.
+  With a tools-only upgrade on MiniOS 5.1.1, the original merged-mode updater
+  can leave a package listed as installed after reboot even when the module is
+  absent. Removing that stale record requires an updated MiniOS Live Config.
+  Legacy modules do not need `minios-dpkg-state` for this.
   Requires root.
 
 * `next-boot enable NAME [--json]`
-  Atomically restores a module from `modules-disabled/` to its corresponding
-  `modules/` store without replacing an existing file. Requires root.
+  Validates the module from `modules-disabled/` with the same checks as `add`,
+  then moves it to `modules/` in a single rename without replacing an existing
+  file. Both directories must be on the same filesystem. Requires root.
 
 * `next-boot delete NAME [--json]`
   Permanently deletes a module from writable `modules-disabled/` storage. The

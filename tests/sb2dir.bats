@@ -38,6 +38,25 @@ run_real() {
     run env PATH="$SYSTEM_PATH" NO_COLOR=1 "$SB2DIR" "$@"
 }
 
+@test "extraction records legacy package format without changing the source archive" {
+    require_real_tools
+    local tree="$TEST_ROOT/legacy" archive="$TEST_ROOT/legacy.sb" before
+    mkdir -p "$tree/var/lib/dpkg"
+    printf 'Package: legacy\nVersion: 1\n\n' >"$tree/var/lib/dpkg/status"
+    printf 'minios-cumulative-status 1\n' >"$tree/var/lib/dpkg/.minios-cumulative-status"
+    mksquashfs "$tree" "$archive" -comp gzip -noappend -no-progress >/dev/null
+    before=$(sha256sum "$archive")
+
+    run_real "$archive" "$OUT/extracted"
+    [ "$status" -eq 0 ]
+    [ "$(sha256sum "$archive")" = "$before" ]
+    cmp "$tree/var/lib/dpkg/.minios-cumulative-status" \
+        "$OUT/extracted/var/lib/dpkg/.minios-cumulative-status"
+    run python3 -I -c 'import json, sys; origin = json.load(open(sys.argv[1])); assert origin["package_state_format"] == "legacy"; assert origin["source_sha256"] == sys.argv[2]' \
+        "$OUT/extracted/.minios-module-origin.json" "${before%% *}"
+    [ "$status" -eq 0 ]
+}
+
 # --- argument and validation surface -------------------------------------
 
 @test "caller marker cancels a privileged extractor across the UID boundary" {
@@ -69,9 +88,63 @@ FAKE
 }
 
 @test "missing operands print usage and fail" {
-    run_stub "$TEST_ROOT/module.sb"
+    run_stub
     [ "$status" -eq 1 ]
     [[ $output == *Usage:* ]]
+}
+
+@test "a Thunar .sb module requires root for in-place extraction" {
+    (( EUID != 0 )) || skip 'requires an unprivileged user'
+    local source="$TEST_ROOT/selected module.sb"
+    make_stub_module "$source"
+    run_stub "$source"
+    [ "$status" -eq 1 ]
+    [[ $output == *"In-place conversion requires root"* ]]
+    [ "$(cat "$source")" = "stub SquashFS module" ]
+    [ ! -e "$TEST_ROOT/selected module" ]
+}
+
+@test "in-place extraction failure leaves the original module at its original path" {
+    (( EUID == 0 )) || skip 'requires root for in-place conversion'
+    local source="$TEST_ROOT/module.sb"
+    make_stub_module "$source"
+    UNSQUASHFS_STATUS=2 run_stub "$source"
+    [ "$status" -eq 5 ]
+    [[ $output == *"failed to extract the module"* ]]
+    [ "$(cat "$source")" = "stub SquashFS module" ]
+    [ -z "$(find "$TEST_ROOT" -maxdepth 1 -name '.sb2dir.*')" ]
+}
+
+@test "one-argument extraction handles custom extensions and modules without extensions" {
+    local source="$TEST_ROOT/module.bundle"
+    make_stub_module "$source"
+    run_stub --bext bundle "$source"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$TEST_ROOT/module/top.txt")" = top ]
+    run_stub "$source"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$source.dir/top.txt")" = top ]
+}
+
+@test "one-argument extraction refuses an occupied default target" {
+    local source="$TEST_ROOT/module.bundle"
+    make_stub_module "$source"
+    mkdir "$TEST_ROOT/module"
+    printf 'keep\n' >"$TEST_ROOT/module/original.txt"
+    run_stub --bext bundle "$source"
+    [ "$status" -eq 4 ]
+    [ "$(cat "$TEST_ROOT/module/original.txt")" = keep ]
+    [ "$(cat "$source")" = "stub SquashFS module" ]
+}
+
+@test "json extraction still requires an explicit target and writes no stdout on usage errors" {
+    local source="$TEST_ROOT/module.sb" result=0
+    make_stub_module "$source"
+    "$SB2DIR" --json "$source" >"$OUT/stdout" 2>"$OUT/stderr" || result=$?
+    [ "$result" -eq 1 ]
+    [ ! -s "$OUT/stdout" ]
+    grep -q 'Usage:' "$OUT/stderr"
+    [ ! -e "$TEST_ROOT/module" ]
 }
 
 @test "unknown option is rejected" {

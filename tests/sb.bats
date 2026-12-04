@@ -29,10 +29,12 @@ mock_next_boot_mounts() {
     perch_source=/dev/perch-alias
     perch_device=8:2
     findmnt() {
-        case "$*" in
-        "-rn --nofsroot --mountpoint $LIVE/perch -o SOURCE")
+        # Bats 0.4 leaves IFS set to newline after run. Match the actual argv.
+        [[ $# == 6 && $1 == -rn && $2 == --nofsroot && $5 == -o && $6 == SOURCE ]] || return 1
+        case "$3:$4" in
+        "--mountpoint:$LIVE/perch")
             [ -n "$perch_source" ] && printf '%s\n' "$perch_source" ;;
-        "-rn --nofsroot --target $data -o SOURCE")
+        "--target:$data")
             [ -n "$data_source" ] && printf '%s\n' "$data_source" ;;
         *) return 1 ;;
         esac
@@ -61,18 +63,123 @@ mock_next_boot_mounts() {
 }
 
 @test "runtime refresh uses the documented live module mode setting" {
-    run grep -Fq 'if [ "${LIVE_MODULE_MODE:-}" = "merged" ]; then' "$SB"
+    load_sb_functions
+    PACKAGE_FORMAT=legacy
+    LIVE_MODULE_MODE=simple
+    function /usr/sbin/minios-update-dpkg { printf '%s\n' "$3"; }
+    run refresh_dpkg
     [ "$status" -eq 0 ]
-    run grep -Fq 'if [ "${MODULE_MODE:-}" = "merged" ]; then' "$SB"
-    [ "$status" -ne 0 ]
+    [ -z "$output" ]
+
+    LIVE_MODULE_MODE=merged
+    run refresh_dpkg
+    [ "$status" -eq 0 ]
+    [ "$output" = merged ]
+
+    PACKAGE_FORMAT=format-1
+    LIVE_MODULE_MODE=simple
+    run refresh_dpkg
+    [ "$status" -eq 0 ]
+    [ "$output" = simple ]
 }
 
-@test "package rejects only incompatible installed live-config versions" {
+@test "tools can be installed with the legacy live-config and without the state tool" {
     control="$BATS_TEST_DIRNAME/../debian/control"
-    run grep -Fx 'Breaks: minios-live-config (<< 12.0.0)' "$control"
-    [ "$status" -eq 0 ]
-    run grep -E '^(Depends|Recommends):.*minios-live-config' "$control"
+    run grep -E '^(Depends|Recommends):.*(minios-live-config|minios-dpkg-state)|^Breaks:.*minios-live-config' "$control"
     [ "$status" -ne 0 ]
+    grep -Fxq 'Breaks: minios-dpkg-state (<< 12.0.1)' "$control"
+}
+
+@test "legacy fallback locks both dpkg files across exec without the state tool" {
+    local helper="$BATS_TEST_DIRNAME/../lib/minios_convert_engine.py"
+    local db="$TEST_ROOT/dpkg"
+    mkdir "$db"
+    python3 -I - "$helper" "$db" <<'PY'
+import fcntl
+import os
+import subprocess
+import sys
+
+helper, db = sys.argv[1:]
+lock = [sys.executable, "-I", helper, "locked-legacy", db]
+with open(os.path.join(db, "lock"), "w") as file:
+    fcntl.lockf(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    attempt = subprocess.run(lock + ["/bin/true"], stderr=subprocess.PIPE)
+    assert attempt.returncode != 0 and b"dpkg database is busy" in attempt.stderr
+
+with subprocess.Popen(lock + ["/bin/sh", "-c", 'echo "$MINIOS_DPKG_LOCKED"; read -r line'],
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE) as held:
+    assert held.stdout.readline() == b"1\n"
+    for name in ("lock-frontend", "lock"):
+        with open(os.path.join(db, name), "r+") as file:
+            try:
+                fcntl.lockf(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("{} was not locked across exec".format(name))
+    assert held.communicate(b"\n")[0] == b""
+    assert held.returncode == 0
+PY
+}
+
+@test "nested activation refresh inherits the OFD-locked dpkg descriptors" {
+    load_sb_functions
+    local helper="$BATS_TEST_DIRNAME/../lib/minios_convert_engine.py"
+    local state_tool=${MINIOS_DPKG_STATE_TEST_TOOL:-$(command -v minios-dpkg-state)}
+    local root="$TEST_ROOT/locked-root" db="$TEST_ROOT/locked-root/var/lib/dpkg"
+    local script="$TEST_ROOT/activate-refresh"
+    mkdir -p "$db"
+    cat >"$script" <<'SH'
+set -e
+SB_FUNCTIONS=$1
+DPKG_FIXTURE=$2
+. "$SB_FUNCTIONS"
+LIVE_MODULE_MODE=merged
+BUNDLES=$DPKG_FIXTURE/bundles
+CHANGES=$DPKG_FIXTURE/changes
+activate() {
+    have_dpkg_locks "$DPKG_FIXTURE"
+    ACTIVATION_PENDING=$DPKG_FIXTURE/extra.sb
+    touch "$ACTIVATION_PENDING"
+}
+function /usr/sbin/minios-update-dpkg {
+    [[ $* == "$BUNDLES $CHANGES merged" ]] || return 1
+    /bin/bash -c '. "$1"; have_dpkg_locks "$2"' _ "$SB_FUNCTIONS" "$DPKG_FIXTURE"
+}
+fix_system() {
+    refresh_dpkg
+    release_dpkg_locks
+}
+restart_xfce_panel() { :; }
+activate_and_refresh extra.sb
+! have_dpkg_locks "$DPKG_FIXTURE"
+SH
+
+    run python3 -I "$helper" locked-legacy "$db" /bin/bash "$script" "$TEST_ROOT/sb-functions" "$db"
+    [ "$status" -eq 0 ]
+    [[ $output == *'MiniOS bundle activated: extra.sb'* ]]
+
+    run "$state_tool" locked "$root" /usr/bin/env MINIOS_DPKG_LOCKED=1 \
+        /bin/bash "$script" "$TEST_ROOT/sb-functions" "$db"
+    [ "$status" -eq 0 ]
+    [[ $output == *'MiniOS bundle activated: extra.sb'* ]]
+}
+
+@test "dpkg lock validation rejects stale descriptors and non-dpkg flock locks" {
+    load_sb_functions
+    local db="$TEST_ROOT/dpkg"
+    mkdir "$db"
+    MINIOS_DPKG_LOCKED=1 MINIOS_DPKG_FRONTEND_FD=64 MINIOS_DPKG_DB_FD=65
+    run have_dpkg_locks "$db"
+    [ "$status" -ne 0 ]
+
+    exec 64>"$db/lock-frontend" 65>"$db/lock"
+    flock -x 64
+    flock -x 65
+    run have_dpkg_locks "$db"
+    [ "$status" -ne 0 ]
+    exec 64>&- 65>&-
 }
 
 @test "JSON list preserves order and delimiter-sensitive paths" {
@@ -222,6 +329,53 @@ mock_next_boot_mounts() {
     [[ $output == *"Cannot update AUFS branch inventory"* ]]
     grep -Fq "remount,del:$BUNDLES/05-extra.sb" "$log"
     [ ! -d "$BUNDLES/05-extra.sb" ]
+}
+
+@test "activation accepts legacy and neutral branches and rejects a mixed chain before attachment" {
+    load_sb_functions
+    BUNDLES="$TEST_ROOT/bundles"
+    RAMSTORE="$TEST_ROOT/modules"
+    local core="$BUNDLES/00-core.sb" module="$TEST_ROOT/50-extra.sb"
+    local log="$TEST_ROOT/activation.log" kind
+    mkdir -p "$core/var/lib/dpkg"
+    : >"$core/var/lib/dpkg/status"
+    : >"$module"
+    df() { printf '%s\n' '/dev/test 1 1 1 1% /'; }
+    print_branches() {
+        if [[ ${1:-} == roots ]]; then printf '%s\0' "$core"; fi
+    }
+    mount() {
+        printf '%s\n' "$*" >>"$log"
+        if [[ $1 == -n && $kind != none ]]; then
+            mkdir -p "${!#}/var/lib/dpkg"
+            if [[ $kind == legacy ]]; then
+                : >"${!#}/var/lib/dpkg/status"
+            else
+                mkdir "${!#}/var/lib/dpkg/status.d"
+            fi
+        fi
+    }
+    umount() {
+        rm -f -- "$1/var/lib/dpkg/status"
+        rmdir -- "$1/var/lib/dpkg/status.d" "$1/var/lib/dpkg" "$1/var/lib" "$1/var" 2>/dev/null || true
+    }
+    aufs_manifest_add() { :; }
+
+    kind=format-1
+    run activate "$module"
+    [ "$status" -ne 0 ]
+    [[ $output == *'mixed legacy and format-1'* ]]
+    ! grep -Fq 'remount,add' "$log"
+    [ ! -e "$BUNDLES/50-extra.sb" ]
+    [ ! -e "$AUFS_BRANCH_LOCK.pending/50-extra.sb" ]
+
+    for kind in legacy none; do
+        run activate "$module"
+        [ "$status" -eq 0 ]
+        grep -Fq "remount,add:1:$BUNDLES/50-extra.sb" "$log"
+        umount "$BUNDLES/50-extra.sb"
+        rmdir "$BUNDLES/50-extra.sb"
+    done
 }
 
 @test "retrying an active module republishes dpkg status without mounting again" {
@@ -621,10 +775,13 @@ mock_next_boot_mounts() {
 @test "next-boot disable preserves a user module and enable restores it" {
     load_sb_functions
     data="$TEST_ROOT/data/minios"
-    mkdir -p "$data/modules"
+    local legacy="$TEST_ROOT/legacy" original_inode
+    mkdir -p "$data/modules" "$legacy/var/lib/dpkg"
     : >"$data/config.conf"
-    : >"$data/00-core.sb"
-    : >"$data/modules/50-user.sb"
+    : >"$legacy/var/lib/dpkg/status"
+    mksquashfs "$legacy" "$data/00-core.sb" -noappend >/dev/null
+    cp "$data/00-core.sb" "$data/modules/50-user.sb"
+    original_inode=$(stat -c '%d:%i' "$data/modules/50-user.sb")
     discover_data_root() { printf '%s\n' "$data"; }
     boot_arg_value() { return 1; }
     findmnt() { return 1; }
@@ -636,13 +793,13 @@ mock_next_boot_mounts() {
     run next_boot_disable json 50-user.sb
     [ "$status" -eq 0 ]
     [ ! -e "$data/modules/50-user.sb" ]
-    [ -f "$data/modules-disabled/50-user.sb" ]
+    [ "$(stat -c '%d:%i' "$data/modules-disabled/50-user.sb")" = "$original_inode" ]
     run python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["operation"] == "next-boot-disable"; assert d["name"] == "50-user.sb"; assert d["path"].endswith("/modules-disabled/50-user.sb")' "$output"
     [ "$status" -eq 0 ]
 
     run next_boot_enable json 50-user.sb
     [ "$status" -eq 0 ]
-    [ -f "$data/modules/50-user.sb" ]
+    [ "$(stat -c '%d:%i' "$data/modules/50-user.sb")" = "$original_inode" ]
     [ ! -e "$data/modules-disabled/50-user.sb" ]
     run python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["operation"] == "next-boot-enable"; assert d["name"] == "50-user.sb"; assert d["path"].endswith("/modules/50-user.sb")' "$output"
     [ "$status" -eq 0 ]
@@ -651,6 +808,217 @@ mock_next_boot_mounts() {
     [ "$status" -ne 0 ]
     [[ $output == *"read-only in the next-boot composition"* ]]
     [ -f "$data/00-core.sb" ]
+}
+
+@test "next-boot disable checks the same-name fallback in the filtered resulting chain" {
+    load_sb_functions
+    data="$TEST_ROOT/data/minios"
+    local extra="$LIVE/perch/minios" legacy="$TEST_ROOT/legacy" format1="$TEST_ROOT/format1"
+    local lower="$data/modules/50-user.sb" higher="$extra/modules/50-user.sb"
+    mkdir -p "$data/modules" "$extra/modules" "$legacy/var/lib/dpkg" "$format1/var/lib/dpkg/status.d"
+    : >"$legacy/var/lib/dpkg/status"
+    mksquashfs "$legacy" "$data/00-core.sb" -noappend >/dev/null
+    mksquashfs "$format1" "$lower" -noappend >/dev/null
+    cp "$data/00-core.sb" "$higher"
+    cp "$lower" "$data/modules/55-blocked.sb"
+    mock_next_boot_mounts
+    discover_data_root() { printf '%s\n' "$data"; }
+    boot_arg_value() {
+        case "$1" in
+        load) printf '%s\n' '00-core,50-user,55-blocked' ;;
+        noload) printf '%s\n' '55-blocked' ;;
+        esac
+    }
+    storage_path_is_durable_writable() { [[ $1 == "$data" || $1 == "$LIVE/perch" ]]; }
+
+    run next_boot_disable json 50-user.sb
+    [ "$status" -ne 0 ]
+    [[ $output == *'mixed legacy and format-1'* ]]
+    cmp "$higher" "$data/00-core.sb"
+    cmp "$lower" "$data/modules/55-blocked.sb"
+    [ ! -e "$extra/modules-disabled" ]
+
+    # The current selection is now mixed; removing the higher-priority
+    # candidate repairs it, and the filtered module still has no effect.
+    cp "$lower" "$higher"
+    cp "$data/00-core.sb" "$lower"
+    run next_boot_disable json 50-user.sb
+    [ "$status" -eq 0 ]
+    [ ! -e "$higher" ]
+    cmp "$extra/modules-disabled/50-user.sb" "$data/modules/55-blocked.sb"
+    run print_next_boot json
+    [ "$status" -eq 0 ]
+    run python3 -c 'import json,sys; assert [m["source"] for m in json.loads(sys.argv[1])["modules"]] == sys.argv[2:]' \
+        "$output" "$data/00-core.sb" "$lower"
+    [ "$status" -eq 0 ]
+}
+
+@test "next-boot add and enable reject an incompatible module on a legacy base" {
+    load_sb_functions
+    data="$TEST_ROOT/data/minios"
+    legacy="$TEST_ROOT/legacy"
+    format1="$TEST_ROOT/format1"
+    mkdir -p "$data/modules" "$data/modules-disabled" \
+        "$legacy/var/lib/dpkg" "$format1/var/lib/dpkg/status.d"
+    : >"$legacy/var/lib/dpkg/status"
+    mksquashfs "$legacy" "$data/00-core.sb" -noappend >/dev/null
+    mksquashfs "$legacy" "$TEST_ROOT/30-legacy.sb" -noappend >/dev/null
+    mksquashfs "$format1" "$TEST_ROOT/50-incompatible.sb" -noappend >/dev/null
+    cp "$TEST_ROOT/50-incompatible.sb" "$data/modules-disabled/"
+    discover_data_root() { printf '%s\n' "$data"; }
+    boot_arg_value() { return 1; }
+    findmnt() { return 1; }
+    storage_path_is_durable_writable() { [ "$1" = "$data" ]; }
+
+    run next_boot_add json "$TEST_ROOT/30-legacy.sb"
+    [ "$status" -eq 0 ]
+    cmp "$TEST_ROOT/30-legacy.sb" "$data/modules/30-legacy.sb"
+
+    run next_boot_add json "$TEST_ROOT/50-incompatible.sb"
+    [ "$status" -ne 0 ]
+    [[ $output == *'mixed legacy and format-1'* ]]
+    [ ! -e "$data/modules/50-incompatible.sb" ]
+
+    run next_boot_enable json 50-incompatible.sb
+    [ "$status" -ne 0 ]
+    [[ $output == *'mixed legacy and format-1'* ]]
+    [ ! -e "$data/modules/50-incompatible.sb" ]
+    cmp "$TEST_ROOT/50-incompatible.sb" "$data/modules-disabled/50-incompatible.sb"
+}
+
+@test "next-boot add and enable validate format-1 records before publication" {
+    load_sb_functions
+    local state_tool=${MINIOS_DPKG_STATE_TEST_TOOL:-$(command -v minios-dpkg-state)}
+    data="$TEST_ROOT/data/minios"
+    local tree="$TEST_ROOT/modern-tree" db="$TEST_ROOT/modern-tree/var/lib/dpkg"
+    mkdir -p "$data/modules" "$data/modules-disabled" "$db" "$TEST_ROOT/neutral-tree" \
+        "$TEST_ROOT/symlink-tree/var/lib"
+    printf 'Package: example\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1\n\n' \
+        >"$TEST_ROOT/status"
+    "$state_tool" split /dev/null "$TEST_ROOT/status" "$db/status.d"
+    mksquashfs "$tree" "$data/00-core.sb" -noappend >/dev/null
+    cp "$data/00-core.sb" "$TEST_ROOT/30-valid.sb"
+    local record
+    record=$(find "$db/status.d/records" -type f -print -quit)
+    printf 'malformed record\n' >"$record"
+    mksquashfs "$tree" "$TEST_ROOT/40-invalid.sb" -noappend >/dev/null
+    ln -s /db "$TEST_ROOT/symlink-tree/var/lib/dpkg"
+    mksquashfs "$TEST_ROOT/symlink-tree" "$TEST_ROOT/50-unsafe.sb" -noappend >/dev/null
+    mksquashfs "$TEST_ROOT/neutral-tree" "$TEST_ROOT/60-neutral.sb" -noappend >/dev/null
+    cp "$TEST_ROOT/40-invalid.sb" "$data/modules-disabled/"
+    discover_data_root() { printf '%s\n' "$data"; }
+    boot_arg_value() { return 1; }
+    findmnt() { return 1; }
+    storage_path_is_durable_writable() { [ "$1" = "$data" ]; }
+
+    run next_boot_add json "$TEST_ROOT/40-invalid.sb"
+    [ "$status" -ne 0 ]
+    [[ $output == *'invalid format-1 module package state'* ]]
+    [ ! -e "$data/modules/40-invalid.sb" ]
+    [ -z "$(find "$data/modules" -name '.minios-module-*.tmp' -print -quit)" ]
+
+    run next_boot_enable json 40-invalid.sb
+    [ "$status" -ne 0 ]
+    [[ $output == *'invalid format-1 module package state'* ]]
+    [ ! -e "$data/modules/40-invalid.sb" ]
+    cmp "$TEST_ROOT/40-invalid.sb" "$data/modules-disabled/40-invalid.sb"
+
+    run next_boot_add json "$TEST_ROOT/50-unsafe.sb"
+    [ "$status" -ne 0 ]
+    [[ $output == *'invalid module dpkg path'* ]]
+    [ ! -e "$data/modules/50-unsafe.sb" ]
+
+    run next_boot_add json "$TEST_ROOT/60-neutral.sb"
+    [ "$status" -eq 0 ]
+    run next_boot_add json "$TEST_ROOT/30-valid.sb"
+    [ "$status" -eq 0 ]
+    run next_boot_disable json 30-valid.sb
+    [ "$status" -eq 0 ]
+    chmod 0600 "$data/modules-disabled/30-valid.sb"
+    local original_inode
+    original_inode=$(stat -c '%d:%i' "$data/modules-disabled/30-valid.sb")
+    run next_boot_enable json 30-valid.sb
+    [ "$status" -eq 0 ]
+    [ ! -e "$data/modules-disabled/30-valid.sb" ]
+    [ "$(stat -c '%a' "$data/modules/30-valid.sb")" = 600 ]
+    [ "$(stat -c '%d:%i' "$data/modules/30-valid.sb")" = "$original_inode" ]
+    cmp "$TEST_ROOT/30-valid.sb" "$data/modules/30-valid.sb"
+}
+
+@test "next-boot enable refuses a disabled module replaced during validation" {
+    load_sb_functions
+    local tree="$TEST_ROOT/tree" source="$TEST_ROOT/disabled/50-user.sb"
+    local target="$TEST_ROOT/active/50-user.sb" verifier="$TEST_ROOT/bin/unsquashfs"
+    mkdir -p "$tree" "${source%/*}" "${target%/*}" "${verifier%/*}"
+    mksquashfs "$tree" "$source" -noappend >/dev/null
+    {
+        printf '#!/bin/bash\nsource=%q\n' "$source"
+        cat <<'SH'
+set -e
+[[ $4 == /proc/self/fd/* && $4 -ef $source ]]
+mv -- "$source" "$source.old"
+printf 'replacement\n' >"$source"
+exec /usr/bin/unsquashfs "$@"
+SH
+    } >"$verifier"
+    chmod 0755 "$verifier"
+
+    run run_convert_engine restore-module "$source" "$target" "$verifier" none
+    [ "$status" -ne 0 ]
+    [[ $output == *'disabled module changed during validation'* ]]
+    [ ! -e "$target" ]
+    [ -f "$source.old" ]
+    [ "$(cat "$source")" = replacement ]
+}
+
+@test "next-boot enable has one name if killed immediately after publication" {
+    local engine="$BATS_TEST_DIRNAME/../lib/minios_convert_engine.py"
+    local tree="$TEST_ROOT/tree" source="$TEST_ROOT/disabled/50-user.sb"
+    local target="$TEST_ROOT/active/50-user.sb" script="$TEST_ROOT/restore.py" original_inode
+    mkdir -p "$tree" "${source%/*}" "${target%/*}"
+    mksquashfs "$tree" "$source" -noappend >/dev/null
+    original_inode=$(stat -c '%d:%i' "$source")
+    cat >"$script" <<'PY'
+import importlib.util
+import os
+import signal
+import sys
+
+engine, source, target, mode = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("engine", engine)
+engine = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(engine)
+rename = engine._RENAMEAT2
+
+def exercise_rename(*args):
+    if mode == "occupied":
+        with open(target, "xb") as file:
+            file.write(b"existing\n")
+    result = rename(*args)
+    if result == 0 and mode == "interrupt":
+        os.kill(os.getpid(), signal.SIGKILL)
+    return result
+
+engine._RENAMEAT2 = None if mode == "unsupported" else exercise_rename
+sys.exit(engine.main([sys.argv[0], "restore-module", source, target, "/usr/bin/unsquashfs", "none"]))
+PY
+
+    run python3 -BI "$script" "$engine" "$source" "$target" unsupported
+    [ "$status" -ne 0 ]
+    [[ $output == *'atomic no-replace rename is unsupported'* ]]
+    [ ! -e "$target" ]
+    [ "$(stat -c '%d:%i' "$source")" = "$original_inode" ]
+
+    run python3 -BI "$script" "$engine" "$source" "$target" occupied
+    [ "$status" -eq 4 ]
+    [ "$(cat "$target")" = existing ]
+    [ "$(stat -c '%d:%i' "$source")" = "$original_inode" ]
+    rm -- "$target"
+
+    run python3 -BI "$script" "$engine" "$source" "$target" interrupt
+    [ "$status" -eq 137 ]
+    [ ! -e "$source" ]
+    [ "$(stat -c '%d:%i' "$target")" = "$original_inode" ]
 }
 
 @test "next-boot delete removes only a writable disabled user module" {
@@ -715,6 +1083,26 @@ mock_next_boot_mounts() {
     [ "$status" -ne 0 ]
     [ ! -e "$target_dir/50-invalid.sb" ]
     [ -z "$(find "$target_dir" -maxdepth 1 -name '.minios-module-*.tmp' -print -quit)" ]
+}
+
+@test "module copy publishes the same inode passed to the SquashFS verifier" {
+    load_sb_functions
+    local tree="$TEST_ROOT/tree" source="$TEST_ROOT/input.sb" target="$TEST_ROOT/target"
+    local verifier="$TEST_ROOT/bin/unsquashfs" seen="$TEST_ROOT/validated-inode"
+    mkdir -p "$tree" "$target" "$TEST_ROOT/bin"
+    mksquashfs "$tree" "$source" -noappend >/dev/null
+    {
+        printf '#!/bin/bash\nseen=%q\n' "$seen"
+        cat <<'SH'
+set -e
+[[ $4 == /proc/self/fd/* ]]
+stat -Lc '%d:%i' "$4" >"$seen"
+exec /usr/bin/unsquashfs "$@"
+SH
+    } >"$verifier"
+    chmod 0755 "$verifier"
+    PATH="$TEST_ROOT/bin:$PATH" publish_module_copy "$source" "$target" 50-valid.sb
+    [ "$(stat -Lc '%d:%i' "$target/50-valid.sb")" = "$(cat "$seen")" ]
 }
 
 @test "privileged module path helpers refuse symlinked directory components" {
@@ -790,11 +1178,13 @@ mock_next_boot_mounts() {
     BUNDLES="$TEST_ROOT/bundles"
     RAMSTORE="$TEST_ROOT/ramstore"
     AUFS_BRANCH_MANIFEST="$TEST_ROOT/no-manifest"
-    mkdir -p "$BUNDLES/test.sb" "$RAMSTORE"
+    mkdir -p "$BUNDLES/test.sb" "$BUNDLES/core.sb/var/lib/dpkg" "$RAMSTORE"
+    : >"$BUNDLES/core.sb/var/lib/dpkg/status"
     log="$TEST_ROOT/deactivate.log"
     rmdir_calls=0
 
     aufs_manifest_lock() { return 0; }
+    print_branches() { printf '%s\0' "$BUNDLES/test.sb" "$BUNDLES/core.sb"; }
     aufs_manifest_remove() { printf '%s\n' manifest-remove >>"$log"; return 0; }
     capture_xfce_panel_context() { printf '%s\n' capture >>"$log"; XFCE_PANEL_RESTART=true; }
     stop_xfce_panel() { printf '%s\n' stop >>"$log"; }
@@ -812,6 +1202,7 @@ mock_next_boot_mounts() {
 
     deactivate test.sb
 
+    [ "$PACKAGE_FORMAT" = legacy ]
     [ "$XFCE_PANEL_RESTART" = true ]
     [ "$(cat "$log")" = $'capture\nstop\nmanifest-remove\nmount-del\numount' ]
     printf '%s\n' fix-system >>"$log"
@@ -869,6 +1260,7 @@ SH
     log="$TEST_ROOT/deactivate-failure.log"
 
     aufs_manifest_lock() { return 0; }
+    print_branches() { printf '%s\0' "$BUNDLES/test.sb"; }
     aufs_manifest_remove() { printf '%s\n' manifest-remove >>"$log"; return 0; }
     capture_xfce_panel_context() { printf '%s\n' capture >>"$log"; XFCE_PANEL_RESTART=true; }
     stop_xfce_panel() { printf '%s\n' stop >>"$log"; }

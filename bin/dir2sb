@@ -15,6 +15,8 @@ export TEXTDOMAIN="minios-tools"
 
 PROGRAM_NAME=${0##*/}
 JSON_OUTPUT=false
+IN_PLACE=false
+IN_PLACE_SNAPSHOT=""
 KEEP_OWNERSHIP=false
 ALLOW_SPECIAL=false
 DISABLE_COLOR=false
@@ -35,24 +37,26 @@ ENDCOLOR=""
 declare -a POSITIONAL=()
 
 help() {
-    printf '%s: %s [OPTIONS] SOURCE_DIRECTORY TARGET.%s\n' "$(gettext "Usage")" "$PROGRAM_NAME" "$BEXT"
+    printf '%s: %s [OPTIONS] SOURCE_DIRECTORY [TARGET.%s]\n' "$(gettext "Usage")" "$PROGRAM_NAME" "$BEXT"
     printf '%s\n\n' "$(gettext "Convert a directory tree into a compressed .sb module.")"
     printf '%s:\n' "$(gettext "Options")"
     printf '  -c, --comp TYPE          %s\n' "$(gettext "Compression: zstd, gzip, lzo, lz4, or xz (default: zstd)")"
-    printf '  -b, --bext EXT           %s\n' "$(gettext "Bundle extension used in help text (default: sb)")"
+    printf '  -b, --bext EXT           %s\n' "$(gettext "Extension for the default output file (default: sb)")"
     printf '      --keep-ownership     %s\n' "$(gettext "Preserve all source owners instead of applying module ownership rules (needs privilege)")"
     printf '      --allow-special      %s\n' "$(gettext "Permit device nodes, sockets, and FIFOs (needs privilege)")"
-    printf '      --json               %s\n' "$(gettext "Emit phase events and a machine-readable result")"
+    printf '      --json               %s\n' "$(gettext "Emit phase events and a machine-readable result (requires an explicit target)")"
     printf '      --cancel-file PATH   %s\n' "$(gettext "Cancel when the caller creates this marker file")"
     printf '      --no-color           %s\n' "$(gettext "Disable colored output")"
     printf '      --help               %s\n' "$(gettext "Display this help and exit")"
     printf '      --version            %s\n\n' "$(gettext "Display version information and exit")"
-    printf '%s\n' "$(gettext "The contents of SOURCE_DIRECTORY become the module root. Neither the source")"
-    printf '%s\n' "$(gettext "nor an existing TARGET is modified; the module is published atomically.")"
+    printf '%s\n' "$(gettext "Without a target, a directory ending in .sb is replaced at the same path")"
+    printf '%s\n' "$(gettext "as root. The original is retained only if it cannot be safely removed after publication.")"
+    printf '%s\n' "$(gettext "Otherwise append the bundle extension.")"
+    printf '%s\n' "$(gettext "The source contents become the module root. An explicit target must not exist.")"
 }
 
 brief_help() {
-    printf '%s: %s [OPTIONS] SOURCE_DIRECTORY TARGET.%s\n' "$(gettext "Usage")" "$PROGRAM_NAME" "$BEXT" >&2
+    printf '%s: %s [OPTIONS] SOURCE_DIRECTORY [TARGET.%s]\n' "$(gettext "Usage")" "$PROGRAM_NAME" "$BEXT" >&2
     printf "%s '%s --help' %s\n" "$(gettext "Try")" "$PROGRAM_NAME" "$(gettext "for more information.")" >&2
 }
 
@@ -129,8 +133,10 @@ finish_child_group() {
 
 remove_stage() {
     [[ -n $WORKSPACE_NAME ]] || return 0
+    local -a options=()
+    [[ $IN_PLACE != true ]] || options+=(in-place)
     run_engine cleanup-workspace "$TARGET_PARENT" "$WORKSPACE_NAME" \
-        "$WORKSPACE_DEVICE" "$WORKSPACE_INODE" >/dev/null 2>&1 || true
+        "$WORKSPACE_DEVICE" "$WORKSPACE_INODE" "${options[@]}" >/dev/null 2>&1 || true
     STAGE_TEMP=""
     WORKSPACE_NAME=""
     WORKSPACE_DEVICE=""
@@ -232,16 +238,36 @@ zstd | gzip | lzo | lz4 | xz) ;;
 *) die 1 "$(gettext "Invalid compression type:") $COMP_TYPE" ;;
 esac
 
-if (( ${#POSITIONAL[@]} != 2 )); then
+if (( ${#POSITIONAL[@]} == 0 || ${#POSITIONAL[@]} > 2 )) ||
+   [[ $JSON_OUTPUT == true && ${#POSITIONAL[@]} != 2 ]]; then
     brief_help
     exit 1
 fi
 
 SOURCE_INPUT=${POSITIONAL[0]}
-TARGET_INPUT=${POSITIONAL[1]}
 validate_no_line_break "$(gettext "Source path")" "$SOURCE_INPUT"
+if (( ${#POSITIONAL[@]} == 1 )); then
+    TARGET_INPUT=$SOURCE_INPUT
+    while [[ $TARGET_INPUT == */ ]]; do
+        TARGET_INPUT=${TARGET_INPUT%/}
+    done
+    case ${TARGET_INPUT##*/} in
+    '' | . | ..) die 1 "$(gettext "Specify a target for this source directory:") $SOURCE_INPUT" ;;
+    esac
+    [[ -n $BEXT && $BEXT != */* ]] || die 1 "$(gettext "Invalid bundle extension:") $BEXT"
+    if [[ ${TARGET_INPUT##*/} == *.sb ]]; then
+        IN_PLACE=true
+    else
+        TARGET_INPUT+=."$BEXT"
+    fi
+else
+    TARGET_INPUT=${POSITIONAL[1]}
+fi
 validate_no_line_break "$(gettext "Target path")" "$TARGET_INPUT"
 
+if [[ $IN_PLACE == true && $EUID -ne 0 ]]; then
+    die 1 "$(gettext "In-place conversion requires root; specify a new target for rootless conversion.")"
+fi
 if [[ $KEEP_OWNERSHIP == true && $EUID -ne 0 ]]; then
     die 1 "$(gettext "--keep-ownership requires root privileges")"
 fi
@@ -282,8 +308,8 @@ run_engine() {
 SOURCE_PATH=$(readlink -f -- "$SOURCE_INPUT" 2>/dev/null || true)
 [[ -n $SOURCE_PATH && -d $SOURCE_PATH ]] || die 2 "$(gettext "Source is not a directory:") $SOURCE_INPUT"
 
-# The target must not already exist; its parent must be an existing directory
-# on which the module is atomically published.
+# The parent must exist. In-place publication verifies the source identity
+# again at the exchange; ordinary publication requires a new target.
 TARGET_NAME=${TARGET_INPUT##*/}
 [[ -n $TARGET_NAME && $TARGET_NAME != "." && $TARGET_NAME != ".." ]] ||
     die 1 "$(gettext "Invalid target filename:") $TARGET_INPUT"
@@ -296,15 +322,24 @@ fi
 TARGET_PARENT=$(readlink -f -- "$TARGET_PARENT_INPUT" 2>/dev/null || true)
 [[ -n $TARGET_PARENT && -d $TARGET_PARENT ]] ||
     die 2 "$(gettext "Target directory does not exist:") $TARGET_PARENT_INPUT"
-if [[ -e $TARGET_PARENT/$TARGET_NAME || -L $TARGET_PARENT/$TARGET_NAME ]]; then
+if [[ $IN_PLACE == true ]]; then
+    [[ ! -L $TARGET_PARENT/$TARGET_NAME ]] ||
+        die 4 "$(gettext "Cannot replace a symbolic link in place:") $TARGET_INPUT"
+    IN_PLACE_SNAPSHOT=$(run_engine check-in-place \
+        "$TARGET_PARENT" "$TARGET_NAME" "$SOURCE_PATH" directory) || exit $?
+elif [[ -e $TARGET_PARENT/$TARGET_NAME || -L $TARGET_PARENT/$TARGET_NAME ]]; then
     die 4 "$(gettext "Target already exists:") $TARGET_INPUT"
 fi
 
 phase prepare
 
+# Bind provenance and all subsequent reads to the retained source tree.
+exec {SOURCE_FD}<"$SOURCE_PATH" || die 5 "$(gettext "Cannot retain the source directory")"
+SOURCE_BOUND="/proc/$$/fd/$SOURCE_FD"
+
 # sb2dir records provenance explicitly; directory names alone cannot tell an
 # extracted module from a manually assembled tree. Never re-normalize one.
-SOURCE_ORIGIN=$(run_engine source-origin "$SOURCE_PATH") || exit $?
+SOURCE_ORIGIN=$(run_engine source-origin "$SOURCE_BOUND") || exit $?
 if [[ $SOURCE_ORIGIN == module ]]; then
     KEEP_OWNERSHIP=true
     [[ $EUID -eq 0 ]] || die 1 "$(gettext "Repackaging an extracted module requires root privileges")"
@@ -325,19 +360,12 @@ else
     SOURCE_INODE=$(stat -Lc '%i' -- "$SOURCE_PATH")
 fi
 
-# Keep the validated directory open so replacing its pathname cannot redirect
-# mksquashfs to another tree.
-exec {SOURCE_FD}<"$SOURCE_PATH" || die 5 "$(gettext "Cannot retain the source directory")"
-SOURCE_BOUND="/proc/$$/fd/$SOURCE_FD"
 [[ $(stat -Lc '%d:%i' -- "$SOURCE_BOUND") == "$SOURCE_DEVICE:$SOURCE_INODE" ]] ||
     die 5 "$(gettext "Source directory changed during validation")"
 
-if [[ -e $SOURCE_BOUND/var/lib/dpkg/status || -L $SOURCE_BOUND/var/lib/dpkg/status ]]; then
-    die 3 "Monolithic module status is not supported; run minios-dpkg-state pack on a private tree with its build baseline."
-fi
-if [[ -e $SOURCE_BOUND/var/lib/dpkg/status.d || -L $SOURCE_BOUND/var/lib/dpkg/status.d ]]; then
-    /usr/bin/minios-dpkg-state validate "$SOURCE_BOUND" ||
-        die 3 "Invalid module package state; run minios-dpkg-state pack on a private tree with its build baseline."
+PACKAGE_FORMAT=$(run_engine check-directory-package-state "$SOURCE_BOUND") || exit $?
+if [[ -n $PACKAGE_FORMAT && $SOURCE_ORIGIN != module ]]; then
+    die 3 "$(gettext "Source module provenance changed during validation")"
 fi
 
 # Compression tuning.
@@ -428,15 +456,22 @@ TOOL_LOG=""
 
 phase publish
 
+declare -a PUBLISH_ARGS=()
+if [[ $IN_PLACE == true ]]; then
+    PUBLISH_ARGS+=("$SOURCE_BOUND" "$IN_PLACE_SNAPSHOT")
+fi
+if [[ -n $PACKAGE_FORMAT ]]; then
+    PUBLISH_ARGS+=(--package-format "$PACKAGE_FORMAT" "$UNSQUASHFS_BIN")
+fi
 PUBLISH_JSON=$(run_engine publish-file "$TARGET_PARENT" "$WORKSPACE_NAME" \
     "$WORKSPACE_DEVICE" "$WORKSPACE_INODE" "$STAGE_NAME" "$TARGET_NAME" \
     "$COMP_TYPE" "${SOURCE_ENTRIES:-}" \
-    "$([[ $JSON_OUTPUT == true ]] && printf 1 || printf 0)") || {
+    "$([[ $JSON_OUTPUT == true ]] && printf 1 || printf 0)" "${PUBLISH_ARGS[@]}") || {
     engine_status=$?
     remove_stage
     die "$engine_status" "$(gettext "Failed to publish the module")"
 }
-# The engine published the staged file and removed the empty workspace.
+# The engine handled the workspace after publication.
 STAGE_TEMP=""
 WORKSPACE_NAME=""
 WORKSPACE_DEVICE=""

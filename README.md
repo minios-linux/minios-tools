@@ -8,10 +8,11 @@ MiniOS Tools provides utilities for creating, managing, and customizing MiniOS l
 
 ## Tools
 
-Package-bearing modules use decomposed dpkg metadata prepared by
-`minios-dpkg-state` from the matching MiniOS build. Writable build roots and
-persistence snapshots retain an ordinary full status file. Modules carrying a
-dpkg database from previous MiniOS builds are not supported.
+Package-bearing modules on current MiniOS bases use decomposed dpkg metadata
+prepared by `minios-dpkg-state`, supplied by MiniOS Live Config. On MiniOS 5
+bases, the tools retain the ordinary dpkg status format and work without that
+helper. Legacy and decomposed package modules cannot share a boot chain.
+Writable build roots and persistence snapshots retain a full status file.
 
 ### System Building
 - **apt2sb** - Install packages from repositories and package them into modules

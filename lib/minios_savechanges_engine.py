@@ -20,6 +20,10 @@ import time
 if __name__ == "__main__":
     sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from minios_live_paths import live_data_path
+from minios_package_state import (
+    STATE_TOOL, PackageStateError, chain_format, live_module_lowers, mounted_tree_formats,
+    require_state_tool, tree_format,
+)
 
 
 class CaptureError(Exception):
@@ -230,6 +234,11 @@ def trusted_tool(path, test_mode):
     if not test_mode and (metadata.st_uid != 0 or stat.S_IMODE(metadata.st_mode) & 0o022):
         fail("capture tool is not trusted: {}".format(os.fsdecode(resolved)))
     return os.fsdecode(resolved)
+
+
+def package_state_tool(test_mode):
+    path = os.environ.get("MINIOS_TOOLS_TEST_DPKG_STATE", STATE_TOOL) if test_mode else STATE_TOOL
+    return trusted_tool(require_state_tool(path), test_mode)
 
 
 def open_absolute_directory(path):
@@ -460,7 +469,9 @@ def read_root_mount(mountinfo_path, aufs_sysfs_path, mounted_root, aufs_branches
             elif aufs_branches_path:
                 upperdir, lowerdirs = read_aufs_branch_inventory(aufs_branches_path)
             else:
-                fail("mounted AUFS branch information is unavailable")
+                fail("mounted AUFS branch information is unavailable: mount options expose "
+                     "only a session ID, and neither AUFS sysfs nor an initramfs branch "
+                     "inventory is available")
         return fstype, upperdir, lowerdirs
     fail("mounted capture root is absent from mountinfo")
 
@@ -778,9 +789,17 @@ INTERNAL_NAMES = {
     b".minios-merge",
     b".minios-build",
 }
+CUMULATIVE_STATUS_PATHS = (
+    b"var/lib/dpkg/.minios-cumulative-status",
+    b"var/lib/dpkg/.wh..minios-cumulative-status",
+)
 
 
 def is_internal(path):
+    # This marker belongs to complete system snapshots, never to an
+    # independent module or a writable-session capture.
+    if rooted(path, CUMULATIVE_STATUS_PATHS):
+        return True
     components = path.split(b"/")
     if components and components[0] in (b"workdir", b".overlay", b".aufs"):
         return True
@@ -2300,11 +2319,23 @@ def execute(arguments):
         copy_plan(root_fd, root_metadata, entries, selected, stripped_opaque,
                   profile, backend, staging)
         # A persistence checkpoint restores an ordinary writable database.
-        # Exported modules instead carry only build-time package-state deltas.
-        # Work exclusively on the already captured, private tree, never on the
-        # mounted upper or on a live dpkg database.
-        staged_status = os.path.join(staging, b"var/lib/dpkg/status")
-        if not direct_session_output and os.path.lexists(staged_status):
+        # For a module export, choose the format from immutable lower branches,
+        # then work exclusively on the captured private tree.
+        staged_format = "none"
+        base_format = "none"
+        if not direct_session_output:
+            staged_format = tree_format(staging)
+            if staged_format != "none":
+                package_lowers = live_module_lowers(lowerdirs) if mounted_root == "/" else lowerdirs
+                base_format = chain_format(mounted_tree_formats(package_lowers))
+        if base_format == "legacy":
+            chain_format((base_format, staged_format))
+            # Keep the MiniOS 5 snapshot, excluding its transient dpkg backup.
+            try:
+                os.unlink(os.path.join(staging, b"var/lib/dpkg/status-old"))
+            except FileNotFoundError:
+                pass
+        elif staged_format == "legacy":
             # Internal baselines are deliberately excluded from the exported
             # tree. Read the original via retained, no-follow descriptors and
             # pass a private copy explicitly to the state tool.
@@ -2345,18 +2376,13 @@ def execute(arguments):
                     break
             if baseline is None:
                 fail("cannot export module dpkg state without a build/module baseline")
-            state_tool = trusted_tool(
-                os.environ.get("MINIOS_TOOLS_TEST_DPKG_STATE", "/usr/bin/minios-dpkg-state")
-                if test_mode else "/usr/bin/minios-dpkg-state", test_mode)
+            state_tool = package_state_tool(test_mode)
             if run_tool([state_tool, "pack", os.fsdecode(staging), baseline],
                         pass_fds=(temp_fd,), child_env=child_env,
                         stdout=sys.stderr) != 0:
                 fail("cannot export module dpkg state (build baseline is required)")
-        elif not direct_session_output and os.path.lexists(
-                os.path.join(staging, b"var/lib/dpkg/status.d")):
-            state_tool = trusted_tool(
-                os.environ.get("MINIOS_TOOLS_TEST_DPKG_STATE", "/usr/bin/minios-dpkg-state")
-                if test_mode else "/usr/bin/minios-dpkg-state", test_mode)
+        elif staged_format == "format-1":
+            state_tool = package_state_tool(test_mode)
             if run_tool([state_tool, "validate", os.fsdecode(staging)],
                         pass_fds=(temp_fd,), child_env=child_env, stdout=sys.stderr) != 0:
                 fail("invalid decomposed module dpkg state")
@@ -2599,7 +2625,7 @@ if __name__ == "__main__":
             print("P:cancelled", flush=True)
         print("E: capture cancelled", file=sys.stderr, flush=True)
         raise SystemExit(130)
-    except CaptureError as error:
+    except (CaptureError, PackageStateError) as error:
         print("E: {}".format(error), file=sys.stderr, flush=True)
         raise SystemExit(1)
     except (OSError, TypeError, UnicodeError, ValueError) as error:

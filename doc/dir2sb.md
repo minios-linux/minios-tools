@@ -62,6 +62,12 @@ when moving or copying the extracted folder, and preserve the tree's metadata.
 An invalid record or a record of unprivileged extraction blocks repackaging;
 re-extract the original module with **sb2dir --keep-ownership** as root.
 
+When the origin record includes the original dpkg format, **dir2sb** verifies
+that the tree and resulting archive retain that format. It can repackage a
+legacy module this way without a running MiniOS base or `minios-dpkg-state`.
+Format-1 records are still validated with `minios-dpkg-state`. Older origin
+records without a format use the same live-base checks as a new folder.
+
 For a newly created folder without an origin record:
 
 1. Root privileges are not required for an ordinary rootless conversion.

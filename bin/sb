@@ -316,6 +316,10 @@ print_branches() {
         for (( INDEX=${#AUFS_BUNDLES[@]}-1; INDEX>=0; INDEX-- )); do
             BUNDLE=${AUFS_BUNDLES[$INDEX]}
             BAS=${BUNDLE##*/}
+            if [ "$FORMAT" = roots ]; then
+                printf '%s\0' "$BUNDLES/$BAS"
+                continue
+            fi
             TARGET=$BUNDLE
             mountpoint -q "$TARGET" 2>/dev/null || TARGET="$BUNDLES/$BAS"
             print_branch_entry "$TARGET" "$FORMAT" || {
@@ -356,6 +360,19 @@ print_branches_json() {
     fi
     rm -f -- "$OUTPUT"
     return 1
+}
+
+active_package_format() {
+    local CANDIDATE="${1:-}" EXCLUDE="${2:-}" ROOT
+    (
+        set -o pipefail
+        {
+            print_branches roots | while IFS= read -r -d '' ROOT; do
+                if [ "$ROOT" != "$EXCLUDE" ]; then printf '%s\0' "$ROOT"; fi
+            done || exit 1
+            if [ -n "$CANDIDATE" ]; then printf '%s\0' "$CANDIDATE"; fi
+        } | run_convert_engine tree-chain-format
+    )
 }
 
 boot_arg_value() {
@@ -631,13 +648,24 @@ secure_remove_module() {
 }
 
 secure_move_module() {
-    run_convert_engine move-file "$1" "$2"
+    run_convert_engine move-file "$@"
 }
 
 publish_module_copy() {
-    local UNSQUASHFS
+    local UNSQUASHFS SOURCE="$1" TARGET_DIR="$2" NAME="$3"
+    shift 3
     UNSQUASHFS=$(command -v unsquashfs) || die "Required command not found: unsquashfs"
-    run_convert_engine copy-module "$1" "$2" "$3" "$UNSQUASHFS" "${PKEXEC_UID:-}"
+    run_convert_engine copy-module "$SOURCE" "$TARGET_DIR" "$NAME" "$UNSQUASHFS" "${PKEXEC_UID:-}" "$@"
+}
+
+next_boot_package_format() {
+    local DATA="$1" EXT="$2" UNSQUASHFS
+    shift 2
+    UNSQUASHFS=$(command -v unsquashfs) || die "Required command not found: unsquashfs"
+    (
+        set -o pipefail
+        next_boot_candidates "$DATA" "$EXT" | run_convert_engine archive-chain-format "$UNSQUASHFS" "$@"
+    )
 }
 
 emit_next_boot_mutation_json() {
@@ -646,7 +674,7 @@ emit_next_boot_mutation_json() {
 
 next_boot_add() {
     local MODE="$1" INPUT="$2" DATA EXT SOURCE NAME TARGET_DIR TARGET
-    local LOAD_FILTER NOLOAD_FILTER
+    local LOAD_FILTER NOLOAD_FILTER PACKAGE_FORMAT
     case "$INPUT" in *$'\n'* | *$'\r'*) die "Module path must not contain line breaks." ;; esac
     DATA=$(discover_data_root) || die "Cannot locate the MiniOS data used for boot."
     EXT=$(bundle_extension)
@@ -661,6 +689,8 @@ next_boot_add() {
         die "Module is excluded by the current load/noload boot filters."
     TARGET_DIR=$(next_boot_add_target "$DATA") ||
         die "No durable writable MiniOS module store is available."
+    PACKAGE_FORMAT=$(next_boot_package_format "$DATA" "$EXT") ||
+        die "Cannot verify the package state selected for next boot."
     if [ "$TARGET_DIR" = "$DATA/modules" ]; then
         ensure_relative_directory "$DATA" modules ||
             die "Cannot create the MiniOS modules directory safely."
@@ -671,7 +701,8 @@ next_boot_add() {
         die "Invalid next-boot module target."
     fi
     TARGET="$TARGET_DIR/$NAME"
-    publish_module_copy "$SOURCE" "$TARGET_DIR" "$NAME" || die "Cannot publish module to the next-boot store."
+    publish_module_copy "$SOURCE" "$TARGET_DIR" "$NAME" "$PACKAGE_FORMAT" ||
+        die "Cannot publish module to the next-boot store."
     if [ "$MODE" = json ]; then
         emit_next_boot_mutation_json next-boot-add "$NAME" "$TARGET"
     else
@@ -706,6 +737,8 @@ next_boot_disable() {
     persistence) TARGET_DIR="$LIVE/perch/minios/modules-disabled" ;;
     *) die "Invalid next-boot module source: $NAME" ;;
     esac
+    next_boot_package_format "$DATA" "$EXT" "$SOURCE" >/dev/null ||
+        die "Cannot verify the package state selected after disabling: $NAME"
     ensure_relative_directory "$(dirname "$TARGET_DIR")" "$(basename "$TARGET_DIR")" ||
         die "Cannot create the disabled module store safely."
     TARGET="$TARGET_DIR/$NAME"
@@ -721,6 +754,7 @@ next_boot_disable() {
 next_boot_enable() {
     local MODE="$1" NAME="$2" DATA EXT SOURCE ORIGIN REMOVABLE TARGET_DIR TARGET
     local CANDIDATE_SOURCE CANDIDATE_ORIGIN CANDIDATE_REMOVABLE LOAD_FILTER NOLOAD_FILTER
+    local PACKAGE_FORMAT UNSQUASHFS
     case "$NAME" in '' | */* | *$'\n'* | *$'\r'*) die "Invalid module name: $NAME" ;; esac
     DATA=$(discover_data_root) || die "Cannot locate the MiniOS data used for boot."
     EXT=$(bundle_extension)
@@ -747,10 +781,13 @@ next_boot_enable() {
     disabled-persistence) TARGET_DIR="$LIVE/perch/minios/modules" ;;
     *) die "Invalid disabled module source: $NAME" ;;
     esac
+    PACKAGE_FORMAT=$(next_boot_package_format "$DATA" "$EXT") ||
+        die "Cannot verify the package state selected for next boot."
+    UNSQUASHFS=$(command -v unsquashfs) || die "Required command not found: unsquashfs"
     ensure_relative_directory "$(dirname "$TARGET_DIR")" "$(basename "$TARGET_DIR")" ||
         die "Cannot create the active module store safely."
     TARGET="$TARGET_DIR/$NAME"
-    secure_move_module "$SOURCE" "$TARGET" ||
+    run_convert_engine restore-module "$SOURCE" "$TARGET" "$UNSQUASHFS" "$PACKAGE_FORMAT" ||
         die "Cannot restore module to the next-boot store: $NAME"
     if [ "$MODE" = json ]; then
         emit_next_boot_mutation_json next-boot-enable "$NAME" "$TARGET"
@@ -850,10 +887,13 @@ activate() {
        { [[ -f $RAMSTORE/$BAS ]] && cut -f2 <<<"$active" | grep -Fxq -- "$RAMSTORE/$BAS" &&
          cmp -s -- "$SB" "$RAMSTORE/$BAS"; }; then
         # Resume the normal post-mount path only if it was interrupted.
+        PACKAGE_FORMAT=$(active_package_format) || die "Cannot verify active module package state"
         [[ ! -f $ACTIVATION_PENDING ]] || return 0
         refresh_dpkg
         exit 0
     fi
+    TGT="$BUNDLES/$BAS"
+    mountpoint -q "$TGT" 2>/dev/null && die "Bundle mount already in use: $TGT"
     # check if the file is part of aufs union, if yes we need to copy it outside
     if df -- "$SB" | cut -d " " -f 1 | grep -q aufs; then
         TGT="$RAMSTORE"
@@ -866,30 +906,36 @@ activate() {
     fi
 
     # mount remount,add
-    TGT="$LIVE/bundles/$BAS"
+    TGT="$BUNDLES/$BAS"
     mkdir -p "$TGT"
 
     mount -n -o loop,ro "$SB" "$TGT"
     if [ $? -ne 0 ]; then
+        rmdir "$TGT"
+        [ -z "$COPIED" ] || rm -f -- "$COPIED"
         die "Error mounting $SB to $TGT, perhaps corrupted download"
     fi
 
-    # add current branch to aufs union
-    if [[ -d $TGT/var/lib/dpkg ]] &&
-       ! /usr/bin/minios-dpkg-state validate "$TGT"; then
+    # Inspect the candidate in isolation before it can affect the root union.
+    if ! PACKAGE_FORMAT=$(active_package_format "$TGT") ||
+       { [[ $PACKAGE_FORMAT != legacy && -d $TGT/var/lib/dpkg ]] &&
+         ! /usr/bin/minios-dpkg-state validate "$TGT"; }; then
         umount "$TGT"
         rmdir "$TGT"
         [ -z "$COPIED" ] || rm -f -- "$COPIED"
-        die "Unsupported module dpkg state; rebuild the module"
+        die "Cannot attach module: incompatible or invalid module dpkg state"
     fi
     if ! mkdir -p -- "${ACTIVATION_PENDING%/*}" || ! touch -- "$ACTIVATION_PENDING"; then
         umount "$TGT"; rmdir "$TGT"
+        [ -z "$COPIED" ] || rm -f -- "$COPIED"
         die "Cannot record pending module activation"
     fi
     mount -t aufs -o "remount,add:1:$TGT=rr+wh" aufs /
     if [ $? -ne 0 ]; then
         umount "$TGT"
         rmdir "$TGT"
+        rm -f -- "$ACTIVATION_PENDING"
+        [ -z "$COPIED" ] || rm -f -- "$COPIED"
         die "Error attaching bundle filesystem to MiniOS"
     fi
     if ! aufs_manifest_add "$TGT"; then
@@ -897,6 +943,7 @@ activate() {
             die "Cannot update AUFS branch inventory or roll back bundle activation"
         umount "$TGT" 2>/dev/null || true
         rmdir "$TGT" 2>/dev/null || true
+        rm -f -- "$ACTIVATION_PENDING"
         [ -z "$COPIED" ] || rm -f -- "$COPIED"
         die "Cannot update AUFS branch inventory"
     fi
@@ -1051,6 +1098,8 @@ deactivate() {
     if [ -z "$SB" ] || [ ! -d "$BUNDLES/$SB" ]; then
         die "Can't find active MiniOS bundle $1"
     fi
+    PACKAGE_FORMAT=$(active_package_format "" "$BUNDLES/$SB") ||
+        die "Cannot verify module package state after deactivation"
 
     capture_xfce_panel_context
     trap 'restore_xfce_panel' EXIT
@@ -1091,10 +1140,26 @@ deactivate() {
     case "$LOOPFILE" in
     "$RAMSTORE"/*) rm -f -- "$LOOPFILE" ;;
     esac
+    rm -f -- "${AUFS_BRANCH_LOCK}.pending/$SB"
 
     echo "MiniOS bundle deactivated: $SB"
     # Keep the panel stopped until the dispatcher has refreshed MiniOS
     # runtime caches.  The EXIT trap still restores it on every failure path.
+}
+
+have_dpkg_locks() {
+    local DPKG_DIR="${1:-/var/lib/dpkg}" FD FILE
+    [[ ${MINIOS_DPKG_LOCKED:-} == 1 ]] || return 1
+    for FILE in lock-frontend lock; do
+        if [[ $FILE == lock-frontend ]]; then
+            FD=${MINIOS_DPKG_FRONTEND_FD:-}
+        else
+            FD=${MINIOS_DPKG_DB_FD:-}
+        fi
+        [[ $FD =~ ^[0-9]+$ && /proc/$$/fd/$FD -ef $DPKG_DIR/$FILE ]] || return 1
+        grep -Eq '^lock:[[:space:]]+[0-9]+: OFDLCK[[:space:]]+ADVISORY[[:space:]]+WRITE[[:space:]]+-1[[:space:]]+[^ ]+ 0 EOF$' \
+            "/proc/$$/fdinfo/$FD" || return 1
+    done
 }
 
 release_dpkg_locks() {
@@ -1104,7 +1169,11 @@ release_dpkg_locks() {
 }
 
 refresh_dpkg() {
-    /usr/sbin/minios-update-dpkg "$BUNDLES" "$CHANGES" ||
+    # MiniOS 5 simple mode leaves the monolithic status to the root union.
+    if [[ $PACKAGE_FORMAT == legacy && $LIVE_MODULE_MODE != merged ]]; then
+        return 0
+    fi
+    /usr/sbin/minios-update-dpkg "$BUNDLES" "$CHANGES" "$LIVE_MODULE_MODE" ||
         die "Cannot refresh dpkg state after changing modules"
 }
 
@@ -1199,6 +1268,9 @@ if [ "$1" = "next-boot" ]; then
         for required_command in unsquashfs; do
             command -v "$required_command" >/dev/null 2>&1 || die "Required command not found: $required_command"
         done
+        exec 8>/run/lock/minios-tools-next-boot.lock ||
+            die "Cannot open the next-boot module lock."
+        flock -x 8 || die "Cannot lock the next-boot module store."
         if [ "$2" = add ]; then
             next_boot_add "$MUTATION_MODE" "$3"
         elif [ "$2" = enable ]; then
@@ -1246,11 +1318,28 @@ done
 if [ -r /etc/live/config.conf ]; then
     . /etc/live/config.conf
 fi
+: "${LIVE_MODULE_MODE:=simple}"
+read -r -a BOOT_ARGUMENTS </proc/cmdline
+for ARG in "${BOOT_ARGUMENTS[@]}"; do
+    case "$ARG" in
+    live-config.module-mode=* | module-mode=*) LIVE_MODULE_MODE=${ARG#*=} ;;
+    esac
+done
 
 if [[ $1 == activate || $1 == deactivate ]]; then
     aufs_support
-    if [[ ${MINIOS_DPKG_LOCKED:-} != 1 ]]; then
-        exec /usr/bin/minios-dpkg-state locked / /usr/bin/env MINIOS_DPKG_LOCKED=1 "$0" "$@"
+    if ! have_dpkg_locks; then
+        if [[ -x /usr/bin/minios-dpkg-state ]]; then
+            exec /usr/bin/minios-dpkg-state locked / /usr/bin/env MINIOS_DPKG_LOCKED=1 "$0" "$@"
+        fi
+        PACKAGE_FORMAT=$(active_package_format) || die "Cannot verify active module package state"
+        [[ $PACKAGE_FORMAT == legacy ]] ||
+            die "Format-1 package modules require minios-dpkg-state from current MiniOS Live Config."
+        if [[ $LIVE_MODULE_MODE == merged && ! -x /usr/sbin/minios-update-dpkg ]]; then
+            die "Legacy merged mode requires minios-update-dpkg from MiniOS Live Config."
+        fi
+        ENGINE=$(converter_engine_path) || die "MiniOS Tools filesystem engine is unavailable."
+        exec /usr/bin/python3 -I "$ENGINE" locked-legacy /var/lib/dpkg "$0" "$@"
     fi
     compgen -G '/var/lib/dpkg/updates/[0-9]*' >/dev/null &&
         die "Complete pending dpkg updates before changing modules"

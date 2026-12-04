@@ -5,7 +5,7 @@
 #
 # Convert a compressed .sb SquashFS module into a directory tree. Filesystem
 # validation and atomic publication are handled by minios_convert_engine.py.
-# The source module is never modified.
+# In-place conversion protects the source module until publication commits.
 
 set -Eeuo pipefail
 
@@ -15,6 +15,8 @@ export TEXTDOMAIN="minios-tools"
 
 PROGRAM_NAME=${0##*/}
 JSON_OUTPUT=false
+IN_PLACE=false
+IN_PLACE_SNAPSHOT=""
 KEEP_OWNERSHIP=false
 ALLOW_SPECIAL=false
 DISABLE_COLOR=false
@@ -35,23 +37,24 @@ ENDCOLOR=""
 declare -a POSITIONAL=()
 
 help() {
-    printf '%s: %s [OPTIONS] SOURCE.%s TARGET_DIRECTORY\n' "$(gettext "Usage")" "$PROGRAM_NAME" "$BEXT"
+    printf '%s: %s [OPTIONS] SOURCE.%s [TARGET_DIRECTORY]\n' "$(gettext "Usage")" "$PROGRAM_NAME" "$BEXT"
     printf '%s\n\n' "$(gettext "Convert a compressed .sb module into a directory tree.")"
     printf '%s:\n' "$(gettext "Options")"
-    printf '  -b, --bext EXT          %s\n' "$(gettext "Bundle extension used in help text (default: sb)")"
+    printf '  -b, --bext EXT          %s\n' "$(gettext "Extension to strip for the default output directory (default: sb)")"
     printf '      --keep-ownership     %s\n' "$(gettext "Restore the module ownership instead of the invoking user (needs privilege)")"
     printf '      --allow-special      %s\n' "$(gettext "Permit device nodes, sockets, and FIFOs (needs privilege)")"
-    printf '      --json               %s\n' "$(gettext "Emit phase events and a machine-readable result")"
+    printf '      --json               %s\n' "$(gettext "Emit phase events and a machine-readable result (requires an explicit target)")"
     printf '      --cancel-file PATH   %s\n' "$(gettext "Cancel when the caller creates this marker file")"
     printf '      --no-color           %s\n' "$(gettext "Disable colored output")"
     printf '      --help               %s\n' "$(gettext "Display this help and exit")"
     printf '      --version            %s\n\n' "$(gettext "Display version information and exit")"
-    printf '%s\n' "$(gettext "TARGET_DIRECTORY must not already exist; it is created atomically. Neither")"
-    printf '%s\n' "$(gettext "the source module nor any existing path is modified.")"
+    printf '%s\n' "$(gettext "Without a target, a module ending in .sb is replaced at the same path")"
+    printf '%s\n' "$(gettext "as root. The original is retained only if it cannot be safely removed after publication.")"
+    printf '%s\n' "$(gettext "Otherwise strip the bundle extension or append .dir. An explicit target must not exist.")"
 }
 
 brief_help() {
-    printf '%s: %s [OPTIONS] SOURCE.%s TARGET_DIRECTORY\n' "$(gettext "Usage")" "$PROGRAM_NAME" "$BEXT" >&2
+    printf '%s: %s [OPTIONS] SOURCE.%s [TARGET_DIRECTORY]\n' "$(gettext "Usage")" "$PROGRAM_NAME" "$BEXT" >&2
     printf "%s '%s --help' %s\n" "$(gettext "Try")" "$PROGRAM_NAME" "$(gettext "for more information.")" >&2
 }
 
@@ -128,8 +131,10 @@ finish_child_group() {
 
 remove_stage() {
     [[ -n $WORKSPACE_NAME ]] || return 0
+    local -a options=()
+    [[ $IN_PLACE != true ]] || options+=(in-place)
     run_engine cleanup-workspace "$TARGET_PARENT" "$WORKSPACE_NAME" \
-        "$WORKSPACE_DEVICE" "$WORKSPACE_INODE" >/dev/null 2>&1 || true
+        "$WORKSPACE_DEVICE" "$WORKSPACE_INODE" "${options[@]}" >/dev/null 2>&1 || true
     STAGE_DIR=""
     WORKSPACE_NAME=""
     WORKSPACE_DEVICE=""
@@ -220,16 +225,32 @@ if [[ -n $CANCEL_FILE ]]; then
     CANCEL_WATCHER=$!
 fi
 
-if (( ${#POSITIONAL[@]} != 2 )); then
+if (( ${#POSITIONAL[@]} == 0 || ${#POSITIONAL[@]} > 2 )) ||
+   [[ $JSON_OUTPUT == true && ${#POSITIONAL[@]} != 2 ]]; then
     brief_help
     exit 1
 fi
 
 SOURCE_INPUT=${POSITIONAL[0]}
-TARGET_INPUT=${POSITIONAL[1]}
 validate_no_line_break "$(gettext "Source path")" "$SOURCE_INPUT"
+if (( ${#POSITIONAL[@]} == 1 )); then
+    [[ -n $BEXT && $BEXT != */* ]] || die 1 "$(gettext "Invalid bundle extension:") $BEXT"
+    if [[ ${SOURCE_INPUT##*/} == *.sb ]]; then
+        TARGET_INPUT=$SOURCE_INPUT
+        IN_PLACE=true
+    elif [[ ${SOURCE_INPUT##*/} == ?*."$BEXT" ]]; then
+        TARGET_INPUT=${SOURCE_INPUT%."$BEXT"}
+    else
+        TARGET_INPUT=$SOURCE_INPUT.dir
+    fi
+else
+    TARGET_INPUT=${POSITIONAL[1]}
+fi
 validate_no_line_break "$(gettext "Target path")" "$TARGET_INPUT"
 
+if [[ $IN_PLACE == true && $EUID -ne 0 ]]; then
+    die 1 "$(gettext "In-place conversion requires root; specify a new target for rootless conversion.")"
+fi
 if [[ $KEEP_OWNERSHIP == true && $EUID -ne 0 ]]; then
     die 1 "$(gettext "--keep-ownership requires root privileges")"
 fi
@@ -274,14 +295,17 @@ run_engine() {
         "$PYTHON_BIN" -I "$CONVERT_ENGINE" "$@"
 }
 
-# Resolve and validate the source module (read-only input, never modified).
+# Resolve and retain the source module as a read-only input.
 SOURCE_PATH=$(readlink -f -- "$SOURCE_INPUT" 2>/dev/null || true)
 [[ -n $SOURCE_PATH && -f $SOURCE_PATH && -r $SOURCE_PATH ]] ||
     die 2 "$(gettext "Source module is not a readable file:") $SOURCE_INPUT"
 exec {SOURCE_FD}<"$SOURCE_PATH" || die 2 "$(gettext "Cannot retain the source module")"
 SOURCE_BOUND="/proc/$$/fd/$SOURCE_FD"
+SOURCE_STAMP=$(stat -Lc '%s:%y' -- "$SOURCE_BOUND") ||
+    die 2 "$(gettext "Cannot inspect the source module")"
 
-# The target directory must not exist; its parent must be an existing directory.
+# In-place publication verifies the source identity again at the exchange.
+# An ordinary target must not exist; its parent must be an existing directory.
 TARGET_NAME=${TARGET_INPUT%/}
 TARGET_NAME=${TARGET_NAME##*/}
 [[ -n $TARGET_NAME && $TARGET_NAME != "." && $TARGET_NAME != ".." ]] ||
@@ -296,7 +320,12 @@ fi
 TARGET_PARENT=$(readlink -f -- "$TARGET_PARENT_INPUT" 2>/dev/null || true)
 [[ -n $TARGET_PARENT && -d $TARGET_PARENT ]] ||
     die 2 "$(gettext "Target parent directory does not exist:") $TARGET_PARENT_INPUT"
-if [[ -e $TARGET_PARENT/$TARGET_NAME || -L $TARGET_PARENT/$TARGET_NAME ]]; then
+if [[ $IN_PLACE == true ]]; then
+    [[ ! -L $TARGET_PARENT/$TARGET_NAME ]] ||
+        die 4 "$(gettext "Cannot replace a symbolic link in place:") $TARGET_INPUT"
+    IN_PLACE_SNAPSHOT=$(run_engine check-in-place \
+        "$TARGET_PARENT" "$TARGET_NAME" "$SOURCE_BOUND" file) || exit $?
+elif [[ -e $TARGET_PARENT/$TARGET_NAME || -L $TARGET_PARENT/$TARGET_NAME ]]; then
     die 4 "$(gettext "Target already exists:") $TARGET_INPUT"
 fi
 
@@ -350,19 +379,25 @@ if (( tool_status != 0 )); then
 fi
 [[ $TOOL_LOG == /dev/null ]] || rm -f -- "$TOOL_LOG"
 TOOL_LOG=""
+[[ $(stat -Lc '%s:%y' -- "$SOURCE_BOUND") == "$SOURCE_STAMP" ]] ||
+    die 5 "$(gettext "Source module changed during extraction")"
 
 phase publish
 
+declare -a IN_PLACE_ARGS=()
+if [[ $IN_PLACE == true ]]; then
+    IN_PLACE_ARGS+=("$IN_PLACE_SNAPSHOT")
+fi
 PUBLISH_JSON=$(run_engine publish-dir "$TARGET_PARENT" "$WORKSPACE_NAME" \
     "$WORKSPACE_DEVICE" "$WORKSPACE_INODE" "$STAGE_NAME" "$TARGET_NAME" \
     "$SOURCE_BOUND" \
     "$([[ $ALLOW_SPECIAL == true ]] && printf 1 || printf 0)" \
-    "$([[ $JSON_OUTPUT == true ]] && printf 1 || printf 0)") || {
+    "$([[ $JSON_OUTPUT == true ]] && printf 1 || printf 0)" "${IN_PLACE_ARGS[@]}") || {
     engine_status=$?
     remove_stage
     die "$engine_status" "$(gettext "Failed to publish the directory")"
 }
-# The engine published the staged tree and removed the empty workspace.
+# The engine handled the workspace after publication.
 STAGE_DIR=""
 WORKSPACE_NAME=""
 WORKSPACE_DEVICE=""

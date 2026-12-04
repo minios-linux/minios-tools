@@ -6,19 +6,32 @@ from __future__ import print_function
 
 import ctypes
 import errno
+import fcntl
 import hashlib
 import json
 import os
 import pwd
+import shutil
+import signal
 import stat
 import subprocess
 import sys
 import sysconfig
+import tempfile
+
+if __package__ in (None, ""):
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from minios_package_state import (
+    PackageStateError, archive_format, chain_format, live_module_lowers,
+    mounted_tree_formats, require_state_tool, tree_format, validate_format1_archive,
+)
 
 
 BLOCK_SIZE = 1024 * 1024
 RENAME_NOREPLACE = 1
+RENAME_EXCHANGE = 2
 MODULE_ORIGIN_FILE = '.minios-module-origin.json'
+KEEP_WORKSPACE = '.keep-original'
 
 
 def read_module_origin(root_fd):
@@ -44,8 +57,14 @@ def read_module_origin(root_fd):
             type(value.get('ownership_preserved')) is not bool or
             not isinstance(value.get('source_sha256'), str) or
             len(value['source_sha256']) != 64 or
-            any(ch not in '0123456789abcdef' for ch in value['source_sha256'])):
+             any(ch not in '0123456789abcdef' for ch in value['source_sha256'])):
         fail(3, 'invalid extracted-module origin record')
+    if 'package_state_format' in value:
+        if value['package_state_format'] not in ('none', 'legacy', 'format-1'):
+            fail(3, 'invalid package-state format in extracted-module origin record')
+        if value['ownership_preserved'] and (
+                metadata.st_uid != os.geteuid() or metadata.st_mode & 0o022):
+            fail(3, 'untrusted extracted-module package-state provenance')
     return value
 
 
@@ -69,6 +88,19 @@ def command_source_origin(arguments):
 
 def write_module_origin(root_fd, source_digest):
     """Publish provenance with the tree, without changing root attributes."""
+    origin = {
+        'product': 'minios-extracted-module',
+        'schema_version': 1,
+        'source_sha256': source_digest,
+        'ownership_preserved': os.geteuid() == 0,
+    }
+    try:
+        # Inspect the private tree produced from the retained archive. An
+        # unusual tree may still be extracted for inspection without granting
+        # it the format-preserving repack path.
+        origin['package_state_format'] = tree_format("/proc/self/fd/{}".format(root_fd))
+    except PackageStateError:
+        pass
     metadata = os.fstat(root_fd)
     try:
         os.fchmod(root_fd, stat.S_IMODE(metadata.st_mode) | stat.S_IWUSR)
@@ -76,12 +108,7 @@ def write_module_origin(root_fd, source_digest):
                              os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                              0o644, dir_fd=root_fd)
         with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
-            json.dump({
-                'product': 'minios-extracted-module',
-                'schema_version': 1,
-                'source_sha256': source_digest,
-                'ownership_preserved': os.geteuid() == 0,
-            }, stream, sort_keys=True)
+            json.dump(origin, stream, sort_keys=True)
             stream.write('\n')
             stream.flush()
             os.fsync(stream.fileno())
@@ -281,9 +308,9 @@ def rename_noreplace(source_fd, source, target_fd, target, allow_link_fallback):
     """Atomically publish ``source`` as ``target`` refusing to overwrite.
 
     Uses ``renameat2(RENAME_NOREPLACE)`` when the kernel and filesystem
-    support it. For regular files an ``O_EXCL`` hard link plus source unlink is
-    an equally atomic fallback. Directory publication fails closed when atomic
-    no-replace rename is unavailable.
+    support it. If permitted, a hard link also publishes a regular file
+    without overwriting the target, but removing the old name is a separate
+    operation. Callers that cannot expose both names must use a true rename.
     """
     source_bytes = source if isinstance(source, bytes) else os.fsencode(source)
     target_bytes = target if isinstance(target, bytes) else os.fsencode(target)
@@ -318,7 +345,7 @@ def rename_noreplace(source_fd, source, target_fd, target, allow_link_fallback):
                 os.unlink(target_bytes, dir_fd=target_fd)
             raise
         return
-    fail(5, "atomic no-replace directory publication is unsupported")
+    fail(5, "atomic no-replace rename is unsupported")
 
 
 def hash_regular_fd(descriptor):
@@ -334,7 +361,7 @@ def hash_regular_fd(descriptor):
     return total, digest.hexdigest()
 
 
-def scan_tree(root_fd):
+def scan_tree(root_fd, sync_contents=False):
     """Walk ``root_fd`` and return (entries, bytes, special_found)."""
     entries = 0
     total_bytes = 0
@@ -344,6 +371,8 @@ def scan_tree(root_fd):
     try:
         while stack:
             current = stack.pop()
+            if sync_contents:
+                fsync_directory(current)
             for name in os.listdir(current):
                 metadata = os.stat(name, dir_fd=current, follow_symlinks=False)
                 mode = metadata.st_mode
@@ -356,6 +385,19 @@ def scan_tree(root_fd):
                     stack.append(child)
                 elif stat.S_ISREG(mode):
                     total_bytes += metadata.st_size
+                    if sync_contents:
+                        content_fd = os.open(
+                            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                            dir_fd=current)
+                        try:
+                            content = os.fstat(content_fd)
+                            if (not stat.S_ISREG(content.st_mode) or
+                                    (content.st_dev, content.st_ino) !=
+                                    (metadata.st_dev, metadata.st_ino)):
+                                fail(5, "staged file identity changed")
+                            os.fsync(content_fd)
+                        finally:
+                            os.close(content_fd)
                 elif stat.S_ISLNK(mode):
                     continue
                 elif (stat.S_ISBLK(mode) or stat.S_ISCHR(mode) or
@@ -436,10 +478,15 @@ def open_workspace(parent_fd, name, expected):
     return descriptor
 
 
-def remove_workspace(parent_fd, name, expected):
+def remove_workspace(parent_fd, name, expected, lock=False):
     descriptor = open_workspace(parent_fd, name, expected)
     try:
-        for child in os.listdir(descriptor):
+        if lock:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        children = os.listdir(descriptor)
+        if KEEP_WORKSPACE in children:
+            fail(5, "workspace holds an in-place conversion backup")
+        for child in children:
             if not remove_tree(descriptor, child):
                 fail(5, "workspace cleanup failed")
     finally:
@@ -488,13 +535,14 @@ def command_create_workspace(arguments):
 
 
 def command_cleanup_workspace(arguments):
-    if len(arguments) != 4:
-        fail(2, "cleanup-workspace requires PARENT NAME DEVICE INODE")
-    parent, name, device_text, inode_text = arguments
+    if len(arguments) not in (4, 5) or (len(arguments) == 5 and arguments[4] != "in-place"):
+        fail(2, "cleanup-workspace requires PARENT NAME DEVICE INODE [in-place]")
+    parent, name, device_text, inode_text = arguments[:4]
     parent_fd = open_absolute_directory(parent)
     try:
         remove_workspace(
-            parent_fd, name, parse_identity(device_text, inode_text))
+            parent_fd, name, parse_identity(device_text, inode_text),
+            lock=len(arguments) == 5)
         fsync_directory(parent_fd)
     finally:
         os.close(parent_fd)
@@ -532,6 +580,265 @@ def fsync_directory(parent_fd):
             raise
 
 
+def entry_identity(parent_fd, name):
+    metadata = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    return metadata.st_dev, metadata.st_ino
+
+
+def rename_exchange(parent_fd, target, workspace_fd, staged):
+    if _RENAMEAT2 is None:
+        fail(5, "atomic exchange is unsupported")
+    if _RENAMEAT2(parent_fd, target, workspace_fd, staged, RENAME_EXCHANGE) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def mount_id(descriptor):
+    with open("/proc/self/fdinfo/{}".format(descriptor), "rb") as stream:
+        for line in stream:
+            if line.startswith(b"mnt_id:"):
+                return line.split()[1]
+    fail(5, "cannot determine source mount identity")
+
+
+def backup_signature(metadata, root=False):
+    # renameat2 changes the root inode's ctime even when its contents stay put.
+    return (metadata.st_dev, metadata.st_ino, metadata.st_mode, metadata.st_uid,
+            metadata.st_gid, metadata.st_size, metadata.st_mtime_ns,
+            0 if root else metadata.st_ctime_ns)
+
+
+def check_backup_directory(descriptor, filesystem_mount):
+    metadata = os.fstat(descriptor)
+    if mount_id(descriptor) != filesystem_mount:
+        fail(5, "backup directory crosses a mount")
+    if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o022:
+        fail(5, "backup contains a directory writable by other users")
+
+
+def open_backup_directory(parent_fd, name, identity, filesystem_mount):
+    descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                         dir_fd=parent_fd)
+    try:
+        metadata = os.fstat(descriptor)
+        if (metadata.st_dev, metadata.st_ino) != identity:
+            fail(5, "backup directory identity changed")
+        check_backup_directory(descriptor, filesystem_mount)
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def snapshot_backup_tree(descriptor, digest, filesystem_mount, plan):
+    entries = {} if plan else None
+    for name in sorted(os.listdir(descriptor)):
+        metadata = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+        signature = backup_signature(metadata)
+        digest.update(os.fsencode(name) + b'\0' + repr(signature).encode('ascii') + b'\0')
+        children = None
+        if stat.S_ISDIR(metadata.st_mode):
+            child_fd = open_backup_directory(descriptor, name, signature[:2],
+                                             filesystem_mount)
+            try:
+                children = snapshot_backup_tree(child_fd, digest, filesystem_mount, plan)
+            finally:
+                os.close(child_fd)
+        if plan:
+            entries[name] = (signature, children)
+    digest.update(b'\0')
+    return entries
+
+
+def snapshot_original(descriptor, directory, plan=False):
+    metadata = os.fstat(descriptor)
+    digest = hashlib.sha256(repr(backup_signature(metadata, root=True)).encode('ascii'))
+    entries = None
+    filesystem_mount = mount_id(descriptor)
+    if directory:
+        check_backup_directory(descriptor, filesystem_mount)
+        from minios_savechanges_engine import CaptureError, nested_mount_paths
+        pathname = os.readlink(os.fsencode("/proc/self/fd/{}".format(descriptor)))
+        try:
+            if nested_mount_paths("/proc/self/mountinfo", pathname):
+                fail(5, "backup contains a mount")
+        except CaptureError as error:
+            fail(5, str(error))
+        entries = snapshot_backup_tree(descriptor, digest, filesystem_mount, plan)
+    return digest.hexdigest(), entries, filesystem_mount
+
+
+def purge_backup_tree(descriptor, entries, filesystem_mount):
+    check_backup_directory(descriptor, filesystem_mount)
+    if set(os.listdir(descriptor)) != entries.keys():
+        fail(5, "backup directory entries changed")
+    for name, (signature, children) in entries.items():
+        current = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+        # Unlinking another name for a hard link changes ctime; the inode,
+        # type, metadata and data size/mtime must still match.
+        if backup_signature(current)[:-1] != signature[:-1]:
+            fail(5, "backup entry changed before cleanup")
+        if children is None:
+            # unlink never follows a symlink and the kernel rejects mounted files.
+            os.unlink(name, dir_fd=descriptor)
+        else:
+            child_fd = open_backup_directory(descriptor, name, signature[:2],
+                                             filesystem_mount)
+            try:
+                purge_backup_tree(child_fd, children, filesystem_mount)
+                if entry_identity(descriptor, name) != signature[:2]:
+                    fail(5, "backup directory identity changed before removal")
+                os.rmdir(name, dir_fd=descriptor)
+            finally:
+                os.close(child_fd)
+
+
+def discard_original(parent_fd, target, published_identity, workspace_name,
+                     workspace_fd, staged, source_fd, source_is_directory,
+                     source_identity, saved_snapshot):
+    if entry_identity(workspace_fd, staged) != source_identity:
+        fail(5, "original identity changed before cleanup")
+    snapshot, entries, filesystem_mount = snapshot_original(
+        source_fd, source_is_directory, plan=True)
+    if snapshot != saved_snapshot:
+        fail(5, "original changed during conversion, or could not be verified before it")
+    if set(os.listdir(workspace_fd)) != {os.fsdecode(staged), KEEP_WORKSPACE}:
+        fail(5, "private workspace contains unexpected entries")
+    if entry_identity(parent_fd, target) != published_identity:
+        fail(5, "published result changed before cleanup")
+
+    # Before this point cancellation leaves the whole backup. Once deletion
+    # starts, defer ordinary termination signals until the cleanup finishes.
+    deferred = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, deferred)
+    try:
+        if signal.sigpending() & deferred:
+            fail(5, "cleanup was interrupted")
+        if entry_identity(workspace_fd, staged) != source_identity:
+            fail(5, "original identity changed after cleanup validation")
+        if source_is_directory:
+            purge_backup_tree(source_fd, entries, filesystem_mount)
+            if entry_identity(workspace_fd, staged) != source_identity:
+                fail(5, "original identity changed before removal")
+            os.rmdir(staged, dir_fd=workspace_fd)
+        else:
+            os.unlink(staged, dir_fd=workspace_fd)
+        fsync_directory(workspace_fd)
+        workspace = os.fstat(workspace_fd)
+        if entry_identity(parent_fd, workspace_name) != (workspace.st_dev, workspace.st_ino):
+            fail(5, "workspace identity changed before removal")
+        os.unlink(KEEP_WORKSPACE, dir_fd=workspace_fd)
+        os.rmdir(workspace_name, dir_fd=parent_fd)
+        fsync_directory(parent_fd)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
+
+def check_in_place(parent_fd, target, source_fd, source_is_directory):
+    if not target or b"/" in target or target in (b".", b".."):
+        fail(2, "invalid in-place target name")
+    parent = os.fstat(parent_fd)
+    source = os.fstat(source_fd)
+    expected_type = stat.S_ISDIR if source_is_directory else stat.S_ISREG
+    if (parent.st_uid != os.geteuid() or parent.st_mode & 0o022 or
+            source.st_uid != os.geteuid() or not expected_type(source.st_mode)):
+        fail(5, "in-place conversion requires an owned source in an owned, "
+             "non-shared parent directory")
+    if mount_id(source_fd) != mount_id(parent_fd):
+        fail(5, "in-place conversion cannot replace a mount point")
+    source_identity = (source.st_dev, source.st_ino)
+    if entry_identity(parent_fd, target) != source_identity:
+        fail(5, "source path changed before in-place publication")
+    if source_is_directory:
+        from minios_savechanges_engine import CaptureError, nested_mount_paths
+        parent_path = os.readlink(os.fsencode("/proc/self/fd/{}".format(parent_fd)))
+        try:
+            mounted = nested_mount_paths("/proc/self/mountinfo",
+                                         os.path.join(parent_path, target))
+        except CaptureError as error:
+            fail(5, str(error))
+        if mounted:
+            fail(5, "in-place conversion cannot replace a directory containing mounts")
+    return source_identity
+
+
+def command_check_in_place(arguments):
+    if len(arguments) != 4 or arguments[3] not in ("file", "directory"):
+        fail(2, "check-in-place requires PARENT TARGET SOURCE file|directory")
+    parent, target, source, kind = arguments
+    parent_fd = open_absolute_directory(parent)
+    try:
+        source_fd = os.open(source, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            check_in_place(parent_fd, os.fsencode(target), source_fd,
+                           kind == "directory")
+            try:
+                print(snapshot_original(source_fd, kind == "directory")[0])
+            except (EngineError, OSError, RecursionError):
+                # The conversion can still commit; the original then stays put
+                # in the private workspace rather than being purged.
+                print("keep")
+        finally:
+            os.close(source_fd)
+    finally:
+        os.close(parent_fd)
+
+
+def publish_in_place(parent_fd, target, workspace_name, workspace_fd, staged,
+                     staged_identity, source_fd, source_is_directory, saved_snapshot):
+    """Exchange the verified result with the opened input, then retire the input."""
+    fcntl.flock(parent_fd, fcntl.LOCK_EX)
+    fcntl.flock(workspace_fd, fcntl.LOCK_EX)
+    source_identity = check_in_place(parent_fd, target, source_fd, source_is_directory)
+
+    # Protect the original from the shell's ordinary workspace cleanup, even
+    # if this process is interrupted between the exchange and its return.
+    marker = os.open(KEEP_WORKSPACE, os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                     0o600, dir_fd=workspace_fd)
+    os.close(marker)
+    exchanged = False
+    backup_identity = None
+    backup_path = os.path.join(
+        os.readlink("/proc/self/fd/{}".format(workspace_fd)), os.fsdecode(staged))
+    try:
+        fsync_directory(workspace_fd)
+        fsync_directory(parent_fd)
+        rename_exchange(parent_fd, target, workspace_fd, staged)
+        exchanged = True
+        backup_identity = entry_identity(workspace_fd, staged)
+        if (backup_identity != source_identity or
+                entry_identity(parent_fd, target) != staged_identity):
+            fail(5, "source or result changed during in-place publication")
+        fsync_directory(workspace_fd)
+        fsync_directory(parent_fd)
+    except BaseException:
+        if exchanged:
+            try:
+                if (backup_identity is None or
+                        entry_identity(workspace_fd, staged) != backup_identity or
+                        entry_identity(parent_fd, target) != staged_identity):
+                    fail(5, "in-place conversion paths changed; refusing rollback")
+                rename_exchange(parent_fd, target, workspace_fd, staged)
+                fsync_directory(workspace_fd)
+                fsync_directory(parent_fd)
+            except BaseException:
+                emit_error("in-place rollback could not finish; retained workspace: "
+                           + os.path.dirname(backup_path))
+                raise
+        os.unlink(KEEP_WORKSPACE, dir_fd=workspace_fd)
+        raise
+    # This is after the durable commit. Cleanup can never roll back the new
+    # result, even if an I/O failure leaves some of the original in staging.
+    try:
+        discard_original(parent_fd, target, staged_identity, workspace_name,
+                         workspace_fd, staged, source_fd, source_is_directory,
+                         source_identity, saved_snapshot)
+    except (EngineError, OSError, RecursionError) as error:
+        print("Conversion committed; cleanup stopped: {}. "
+              "Any remaining original data is in: {}".format(error, backup_path),
+              file=sys.stderr)
+
+
 def command_scan_specials(arguments):
     if len(arguments) != 1:
         fail(2, "scan-specials requires SOURCE_DIR")
@@ -554,19 +861,27 @@ def command_scan_specials(arguments):
 
 
 def command_publish_file(arguments):
-    if len(arguments) != 9:
+    repack = None
+    if len(arguments) in (12, 14) and arguments[-3] == "--package-format":
+        repack = arguments[-2:]
+        arguments = arguments[:-3]
+    if len(arguments) not in (9, 11):
         fail(2, "publish-file requires PARENT WORK DEV INO TEMP TARGET COMP "
-                "ENTRIES JSON")
+                "ENTRIES JSON [IN_PLACE_SOURCE SNAPSHOT] [--package-format FORMAT UNSQUASHFS]")
     parent, work_name, device_text, inode_text, temp_name, target_name, \
-        compression, entries_text, json_text = arguments
+        compression, entries_text, json_text = arguments[:9]
     emit_json = json_text == "1"
+    in_place = len(arguments) == 11
+    if in_place and emit_json:
+        fail(2, "in-place publication does not support JSON")
     expected_workspace = parse_identity(device_text, inode_text)
     parent_fd = open_absolute_directory(parent)
     workspace_fd = -1
     descriptor = -1
     published_identity = None
     try:
-        require_absent(parent_fd, os.fsencode(target_name))
+        if not in_place:
+            require_absent(parent_fd, os.fsencode(target_name))
         workspace_fd = open_workspace(
             parent_fd, work_name, expected_workspace)
         descriptor = os.open(
@@ -580,10 +895,24 @@ def command_publish_file(arguments):
         if ((named.st_dev, named.st_ino) !=
                 (staged.st_dev, staged.st_ino)):
             fail(5, "staged module identity changed")
-        size, digest = hash_regular_fd(descriptor)
         os.fchmod(descriptor, 0o644)
+        if repack is not None:
+            expected_format, unsquashfs = repack
+            validate_archive_package_state(unsquashfs, descriptor, expected_format,
+                                           preserve_format=True)
+        size, digest = hash_regular_fd(descriptor)
         os.fsync(descriptor)
         identity = (staged.st_dev, staged.st_ino)
+        if in_place:
+            source_fd = os.open(arguments[9], os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                publish_in_place(parent_fd, os.fsencode(target_name),
+                                 os.fsencode(work_name), workspace_fd,
+                                 os.fsencode(temp_name), identity, source_fd, True,
+                                 arguments[10])
+            finally:
+                os.close(source_fd)
+            return
         rename_noreplace(
             workspace_fd, os.fsencode(temp_name), parent_fd,
             os.fsencode(target_name), True)
@@ -627,32 +956,39 @@ def command_publish_file(arguments):
 
 
 def command_publish_dir(arguments):
-    if len(arguments) != 9:
+    if len(arguments) not in (9, 10):
         fail(2, "publish-dir requires PARENT WORK DEV INO TEMP TARGET SOURCE "
-                "ALLOW JSON")
+                "ALLOW JSON [IN_PLACE_SNAPSHOT]")
     parent, work_name, device_text, inode_text, temp_name, target_name, \
-        source_file, allow_text, json_text = arguments
+        source_file, allow_text, json_text = arguments[:9]
     allow_special = allow_text == "1"
     emit_json = json_text == "1"
+    in_place = len(arguments) == 10
+    if in_place and emit_json:
+        fail(2, "in-place publication does not support JSON")
     expected_workspace = parse_identity(device_text, inode_text)
     parent_fd = open_absolute_directory(parent)
     workspace_fd = -1
     directory_fd = -1
     published_identity = None
     try:
-        require_absent(parent_fd, os.fsencode(target_name))
+        if not in_place:
+            require_absent(parent_fd, os.fsencode(target_name))
         workspace_fd = open_workspace(
             parent_fd, work_name, expected_workspace)
         directory_fd = os.open(
             os.fsencode(temp_name), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
             dir_fd=workspace_fd)
         staged = os.fstat(directory_fd)
+        if in_place and staged.st_uid != os.geteuid():
+            fail(5, "the extracted directory has a different owner; "
+                 "specify a new target for extraction")
         named = os.stat(os.fsencode(temp_name), dir_fd=workspace_fd,
                         follow_symlinks=False)
         if ((named.st_dev, named.st_ino) !=
                 (staged.st_dev, staged.st_ino)):
             fail(5, "staged directory identity changed")
-        entries, total_bytes, special = scan_tree(directory_fd)
+        entries, total_bytes, special = scan_tree(directory_fd, sync_contents=in_place)
         fsync_directory(directory_fd)
         if special and not allow_special:
             fail(3, "extracted tree contains device nodes, sockets, or FIFOs; "
@@ -663,11 +999,19 @@ def command_publish_dir(arguments):
             if not stat.S_ISREG(source_meta.st_mode):
                 fail(5, "source module is not a regular file")
             source_size, source_digest = hash_regular_fd(source_descriptor)
+            if module_stamp(os.fstat(source_descriptor)) != module_stamp(source_meta):
+                fail(5, "source module changed while recording its provenance")
+            write_module_origin(directory_fd, source_digest)
+            fsync_directory(directory_fd)
+            identity = (staged.st_dev, staged.st_ino)
+            if in_place:
+                publish_in_place(parent_fd, os.fsencode(target_name),
+                                 os.fsencode(work_name), workspace_fd,
+                                 os.fsencode(temp_name), identity, source_descriptor,
+                                 False, arguments[9])
+                return
         finally:
             os.close(source_descriptor)
-        write_module_origin(directory_fd, source_digest)
-        fsync_directory(directory_fd)
-        identity = (staged.st_dev, staged.st_ino)
         rename_noreplace(
             workspace_fd, os.fsencode(temp_name), parent_fd,
             os.fsencode(target_name), False)
@@ -772,8 +1116,7 @@ def command_remove_file(arguments):
 def command_move_file(arguments):
     if len(arguments) != 2:
         fail(2, "move-file requires SOURCE TARGET")
-    source = os.path.abspath(os.fsencode(arguments[0]))
-    target = os.path.abspath(os.fsencode(arguments[1]))
+    source, target = (os.path.abspath(os.fsencode(path)) for path in arguments)
     source_parent, source_name = os.path.split(source)
     target_parent, target_name = os.path.split(target)
     if not source_name or not target_name:
@@ -969,85 +1312,246 @@ def command_copy_tree(arguments):
 
 
 def command_copy_module(arguments):
-    if len(arguments) != 5:
-        fail(2, "copy-module requires SOURCE TARGET_DIR TARGET_NAME UNSQUASHFS CALLER_UID")
-    source, target_dir, target_name, unsquashfs, caller_uid = arguments
+    if len(arguments) not in (5, 6):
+        fail(2, "copy-module requires SOURCE TARGET_DIR TARGET_NAME UNSQUASHFS CALLER_UID [CHAIN_FORMAT]")
+    source, target_dir, target_name, unsquashfs, caller_uid = arguments[:5]
     target_raw = os.fsencode(target_name)
     if not target_name or b"/" in target_raw or target_name in (".", ".."):
         fail(2, "invalid target filename")
 
-    source_fd = open_source_for_caller(source, caller_uid)
     parent_fd = open_absolute_directory(target_dir)
-    temp_fd = -1
-    temp_name = None
-    published_identity = None
+    expected = arguments[5] if len(arguments) == 6 else "none"
     try:
-        source_meta = os.fstat(source_fd)
-        if not stat.S_ISREG(source_meta.st_mode) or source_meta.st_size <= 0:
-            fail(2, "source module is not a nonempty regular file")
-        require_absent(parent_fd, target_raw)
-        for _ in range(128):
-            candidate = (b".minios-module-" +
-                         os.urandom(12).hex().encode("ascii") + b".tmp")
-            try:
-                temp_fd = os.open(
-                    candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                    0o600, dir_fd=parent_fd)
-            except FileExistsError:
-                continue
-            temp_name = candidate
-            break
-        if temp_fd < 0:
-            fail(4, "cannot reserve temporary module file")
-
-        while True:
-            block = os.read(source_fd, BLOCK_SIZE)
-            if not block:
-                break
-            offset = 0
-            while offset < len(block):
-                offset += os.write(temp_fd, block[offset:])
-        os.fchmod(temp_fd, 0o644)
-        os.fsync(temp_fd)
-        staged = os.fstat(temp_fd)
-        identity = (staged.st_dev, staged.st_ino)
-        os.close(temp_fd)
-        temp_fd = -1
-
-        validation_fd = os.open(
-            temp_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
-        try:
-            validation_path = "/proc/{}/fd/{}".format(
-                os.getpid(), validation_fd)
-            status = subprocess.call(
-                [unsquashfs, "-s", validation_path],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                pass_fds=(validation_fd,))
-            if status != 0:
-                fail(5, "staged module is not a valid SquashFS filesystem")
-        finally:
-            os.close(validation_fd)
-
-        rename_noreplace(parent_fd, temp_name, parent_fd, target_raw, True)
-        published_identity = identity
-        published = os.stat(target_raw, dir_fd=parent_fd, follow_symlinks=False)
-        if (published.st_dev, published.st_ino) != identity:
-            fail(5, "published module identity changed")
-        fsync_directory(parent_fd)
-    except BaseException:
-        if temp_fd >= 0:
-            os.close(temp_fd)
-        if temp_name is not None:
-            try:
-                os.unlink(temp_name, dir_fd=parent_fd)
-            except FileNotFoundError:
-                pass
-        if published_identity is not None:
-            rollback_published(parent_fd, target_raw, published_identity, False)
-        raise
+        with os.fdopen(open_source_for_caller(source, caller_uid), "rb") as stream:
+            copy_and_publish_module(stream, parent_fd, target_raw, unsquashfs, expected)
     finally:
-        os.close(source_fd)
         os.close(parent_fd)
+
+
+def module_stamp(metadata):
+    return (metadata.st_dev, metadata.st_ino, metadata.st_size,
+            metadata.st_mtime_ns, metadata.st_ctime_ns)
+
+
+def copy_and_publish_module(source, parent_fd, target, unsquashfs, expected):
+    metadata = os.fstat(source.fileno())
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_size <= 0:
+        fail(2, "source module is not a nonempty regular file")
+    require_absent(parent_fd, target)
+    parent = "/proc/self/fd/{}".format(parent_fd)
+    identity = None
+    published = False
+    try:
+        with tempfile.TemporaryDirectory(prefix=".minios-module-", suffix=".tmp", dir=parent) as workspace:
+            stage_fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                stage = os.fstat(stage_fd)
+                if stage.st_uid != os.geteuid() or stage.st_mode & 0o022:
+                    fail(4, "cannot secure temporary module workspace")
+                # The root-owned workspace protects the temporary name until
+                # the exact validated file is atomically published.
+                name = b"module"
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=stage_fd)
+                with os.fdopen(fd, "wb") as staged:
+                    shutil.copyfileobj(source, staged, BLOCK_SIZE)
+                    staged.flush()
+                    os.fchmod(fd, 0o644)
+                    os.fsync(fd)
+                if module_stamp(os.fstat(source.fileno())) != module_stamp(metadata):
+                    fail(5, "source module changed during copy")
+
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=stage_fd)
+                try:
+                    validate_archive_package_state(unsquashfs, fd, expected)
+                    checked = os.fstat(fd)
+                    identity = (checked.st_dev, checked.st_ino)
+                    rename_noreplace(stage_fd, name, parent_fd, target, True)
+                    published = True
+                    if entry_identity(parent_fd, target) != identity:
+                        fail(5, "published module identity changed")
+                    fsync_directory(parent_fd)
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(stage_fd)
+    except BaseException:
+        if published:
+            rollback_published(parent_fd, target, identity, False)
+        raise
+
+
+def command_restore_module(arguments):
+    if len(arguments) != 4:
+        fail(2, "restore-module requires SOURCE TARGET UNSQUASHFS CHAIN_FORMAT")
+    source, target, unsquashfs, expected = arguments
+    source_parent, source_name = os.path.split(os.path.abspath(os.fsencode(source)))
+    target_parent, target_name = os.path.split(os.path.abspath(os.fsencode(target)))
+    source_dir = open_absolute_directory(source_parent)
+    target_dir = -1
+    try:
+        target_dir = open_absolute_directory(target_parent)
+        require_absent(target_dir, target_name)
+        fd = os.open(source_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source_dir)
+        try:
+            metadata = os.fstat(fd)
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size <= 0:
+                fail(2, "disabled module is not a nonempty regular file")
+            before = module_stamp(metadata)
+            validate_archive_package_state(unsquashfs, fd, expected)
+            os.fsync(fd)
+            current = os.stat(source_name, dir_fd=source_dir, follow_symlinks=False)
+            if module_stamp(current) != before:
+                fail(5, "disabled module changed during validation")
+
+            # Never expose both active and disabled names, even if killed.
+            rename_noreplace(source_dir, source_name, target_dir, target_name, False)
+            if entry_identity(target_dir, target_name) != before[:2]:
+                fail(5, "restored module identity changed")
+            fsync_directory(target_dir)
+            fsync_directory(source_dir)
+        finally:
+            os.close(fd)
+    finally:
+        if target_dir >= 0:
+            os.close(target_dir)
+        os.close(source_dir)
+
+
+def validate_archive_package_state(unsquashfs, fd, expected, preserve_format=False):
+    # A filtered listing can omit a symlink at an ancestor of the dpkg tree.
+    # Inspect the candidate's full metadata listing without extracting its files.
+    current = archive_format(unsquashfs, "/proc/self/fd/{}".format(fd), (fd,), check_ancestors=True)
+    if preserve_format and current != expected:
+        fail(5, "staged module package-state format differs from the original module")
+    chain_format((expected, current))
+    if "format-1" in (expected, current):
+        validate_format1_archive(unsquashfs, fd, current)
+
+
+def command_archive_chain_format(arguments):
+    if len(arguments) not in (1, 2):
+        fail(2, "archive-chain-format requires UNSQUASHFS [EXCLUDED_PATH]")
+    excluded = os.fsencode(arguments[1]) if len(arguments) == 2 else None
+    fields = sys.stdin.buffer.read().split(b"\0")
+    if fields.pop() or len(fields) % 3:
+        fail(2, "invalid module candidate list")
+    # Omit the moved path before collapsing overrides: an older candidate with
+    # the same basename can become the selected module.
+    paths = {os.path.basename(path): path for path in fields[::3] if path != excluded}
+    print(chain_format(archive_format(arguments[0], path) for path in paths.values()))
+
+
+def command_tree_chain_format(arguments):
+    if arguments:
+        fail(2, "tree-chain-format takes module paths from stdin")
+    paths = sys.stdin.buffer.read().split(b"\0")
+    if paths.pop():
+        fail(2, "invalid module branch list")
+    print(chain_format(tree_format(path) for path in paths))
+
+
+def command_prepare_package_state(arguments):
+    if len(arguments) != 2:
+        fail(2, "prepare-package-state requires BUILD_ROOT LOWERDIRS")
+    root, lowerdirs = arguments
+    paths = [path[:-3] if path.endswith("=ro") else path for path in lowerdirs.split(":")]
+    if chain_format(tree_format(path) for path in paths) != "legacy":
+        if subprocess.call([require_state_tool(), "prepare-lowers", root, lowerdirs]) != 0:
+            fail(3, "cannot prepare module package state")
+    # MiniOS 5 build chroots used the full status already visible in the union.
+    elif tree_format(root) != "legacy":
+        fail(3, "legacy build union does not expose a regular dpkg status file")
+
+
+def running_package_format():
+    if not any(os.path.isdir(path) for path in
+               ("/run/initramfs/memory/bundles", "/lib/live/mount/bundles")):
+        return "none"
+    from minios_savechanges_engine import CaptureError, read_root_mount
+    manifest = "/run/initramfs/minios-aufs-branches"
+    try:
+        _fstype, _upper, lowers = read_root_mount(
+            "/proc/self/mountinfo", "/sys/fs/aufs", "/",
+            manifest if os.path.isfile(manifest) else None)
+    except CaptureError as error:
+        fail(3, str(error))
+    return chain_format(mounted_tree_formats(live_module_lowers(lowers)))
+
+
+def command_check_directory_package_state(arguments):
+    if len(arguments) != 1:
+        fail(2, "check-directory-package-state requires SOURCE")
+    root = arguments[0]
+    source_format = tree_format(root)
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        origin = read_module_origin(root_fd)
+    finally:
+        os.close(root_fd)
+    original_format = origin.get('package_state_format') if origin and origin['ownership_preserved'] else None
+    if original_format is not None:
+        if source_format != original_format:
+            fail(3, "source package-state format differs from the original module")
+    elif source_format != "none":
+        base = running_package_format()
+        chain_format((base, source_format))
+        if source_format == "legacy" and base != "legacy":
+            fail(3, "Monolithic module status is not supported without a legacy MiniOS base; "
+                    "run minios-dpkg-state pack on a private tree with its build baseline.")
+    if source_format == "format-1" and subprocess.call([require_state_tool(), "validate", root]) != 0:
+        fail(3, "Invalid module package state; run minios-dpkg-state pack on a private tree with its build baseline.")
+    if original_format is not None:
+        print(original_format)
+
+
+class Flock64(ctypes.Structure):
+    _fields_ = [
+        ("l_type", ctypes.c_short),
+        ("l_whence", ctypes.c_short),
+        ("l_start", ctypes.c_int64),
+        ("l_len", ctypes.c_int64),
+        ("l_pid", ctypes.c_int),
+    ]
+
+
+def command_locked_legacy(arguments):
+    if len(arguments) < 2:
+        fail(2, "locked-legacy requires DPKG_DIRECTORY COMMAND [ARGUMENT ...]")
+    db, command = arguments[0], arguments[1:]
+    # On i386 the OFD command takes the 64-bit-offset struct as well.
+    # Python 3.6 does not necessarily expose the Linux F_OFD_SETLK constant.
+    ofd_setlk = getattr(fcntl, "F_OFD_SETLK", 37)
+    lock = bytes(Flock64(l_type=fcntl.F_WRLCK, l_whence=os.SEEK_SET))
+    db_fd = open_absolute_directory(db)
+    held = []
+    try:
+        for name, envvar in (("lock-frontend", "MINIOS_DPKG_FRONTEND_FD"),
+                             ("lock", "MINIOS_DPKG_DB_FD")):
+            fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         0o660, dir_fd=db_fd)
+            try:
+                # Move above the descriptors Bash uses. Keep the OFD locks
+                # inherited through sb and the synchronous dpkg refresh.
+                locked = fcntl.fcntl(fd, fcntl.F_DUPFD, 64)
+            finally:
+                os.close(fd)
+            held.append(locked)
+            if not stat.S_ISREG(os.fstat(locked).st_mode):
+                fail(3, "invalid dpkg lock file: {}".format(name))
+            try:
+                fcntl.fcntl(locked, ofd_setlk, lock)
+            except OSError as error:
+                if error.errno in (errno.EACCES, errno.EAGAIN):
+                    fail(3, "dpkg database is busy: {}".format(os.path.join(db, name)))
+                raise
+            os.set_inheritable(locked, True)
+            os.environ[envvar] = str(locked)
+        os.environ["MINIOS_DPKG_LOCKED"] = "1"
+        os.execv(command[0], command)
+    finally:
+        for descriptor in held:
+            os.close(descriptor)
+        os.close(db_fd)
 
 
 def command_check_input(arguments):
@@ -1120,6 +1624,7 @@ COMMANDS = {
     "create-workspace": command_create_workspace,
     "cleanup-workspace": command_cleanup_workspace,
     "check-workspace": command_check_workspace,
+    "check-in-place": command_check_in_place,
     "scan-specials": command_scan_specials,
     "ownership-options": command_ownership_options,
     "source-origin": command_source_origin,
@@ -1128,7 +1633,13 @@ COMMANDS = {
     "ensure-directory": command_ensure_directory,
     "remove-file": command_remove_file,
     "move-file": command_move_file,
+    "restore-module": command_restore_module,
     "copy-module": command_copy_module,
+    "archive-chain-format": command_archive_chain_format,
+    "tree-chain-format": command_tree_chain_format,
+    "prepare-package-state": command_prepare_package_state,
+    "check-directory-package-state": command_check_directory_package_state,
+    "locked-legacy": command_locked_legacy,
     "check-input": command_check_input,
     "copy-input": command_copy_input,
     "copy-tree": command_copy_tree,
@@ -1144,6 +1655,9 @@ def main(argv):
     except EngineError as error:
         emit_error(error.message)
         return error.status
+    except PackageStateError as error:
+        emit_error(str(error))
+        return 3
     except FileNotFoundError as error:
         emit_error("missing path: {}".format(error))
         return 2

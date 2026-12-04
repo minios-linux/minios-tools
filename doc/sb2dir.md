@@ -27,7 +27,8 @@ mode. Unprivileged extraction remains available for inspecting ordinary files,
 but cannot preserve ownership or privileged attributes.
 
 Successful extraction adds **.minios-module-origin.json** to the folder. It
-records the original module's SHA-256 and whether extraction preserved owners.
+records the original module's SHA-256, its dpkg package-state format when
+recognized, and whether extraction preserved owners.
 **dir2sb** recognizes this record and automatically preserves extracted modules
 instead of applying its new-folder ownership rules. The record itself is not
 included in the repackaged module. A module already containing this reserved
