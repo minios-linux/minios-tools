@@ -858,7 +858,7 @@ OVERLAY_DEPENDENCY_XATTRS = {
     "user.overlay.redirect", "user.overlay.metacopy", "user.overlay.index",
 }
 
-AUFS_NG_CONTEXT_XATTRS = {"trusted.aufs_ng.origin"}
+AUFS_NG_CONTEXT_XATTRS = {"trusted.aufs_ng.origin", "trusted.aufs_ng.impure"}
 
 
 def list_xattrs(path, follow_symlinks=True):

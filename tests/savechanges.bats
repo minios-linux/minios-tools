@@ -896,6 +896,29 @@ assert opaque == 8, opaque
     [ "$status" -eq 0 ]
 }
 
+@test "aufs-ng directory impure marker is stripped and unknown attributes still fail closed" {
+    python3 -IB - "$BATS_TEST_DIRNAME/../lib" <<'PY'
+import sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import minios_savechanges_engine as engine
+
+for name in ("trusted.aufs_ng.impure", "trusted.aufs_ng.future"):
+    with patch.object(engine, "list_xattrs", return_value=[name]):
+        unsafe = engine.unsafe_union_xattr(0, b"dir")
+        for profile in ("legacy", "exact", "selected", "clean"):
+            before = engine.STRIPPED_XATTRS
+            try:
+                engine.copy_allowed_xattrs(None, None, profile, "aufs", None, False)
+            except engine.CaptureError as error:
+                assert name.endswith(".future") and unsafe == "unknown"
+                assert "unknown union xattr" in str(error)
+            else:
+                assert name.endswith(".impure") and unsafe is None
+                assert engine.STRIPPED_XATTRS == before + 1
+PY
+}
+
 @test "aufs-ng copy-up origin xattr is discarded for exact capture" {
     [ "$EUID" -eq 0 ] || skip 'trusted aufs-ng xattrs require root'
     source_file="$CHANGES/etc/default/copied-up"
