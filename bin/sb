@@ -285,6 +285,7 @@ print_branches() {
                 BRANCH_COUNT=$((BRANCH_COUNT + 1))
                 IFS= read -r RECORD <"$BUNDLE" || return 1
                 BRANCH_PATH=${RECORD%=*}
+                if [[ $FORMAT == layers ]]; then aufs_branch_runtime_path "$BRANCH_PATH"; continue; fi
                 BAS=${BRANCH_PATH##*/}
                 if findmnt -rn --mountpoint "$BUNDLES/$BAS" -t squashfs -o SOURCE \
                         >/dev/null 2>&1; then
@@ -299,6 +300,7 @@ print_branches() {
             while IFS= read -r RECORD; do
                 BRANCH_COUNT=$((BRANCH_COUNT + 1))
                 BRANCH_PATH=${RECORD%=*}
+                if [[ $FORMAT == layers ]]; then aufs_branch_runtime_path "$BRANCH_PATH"; continue; fi
                 BAS=${BRANCH_PATH##*/}
                 if findmnt -rn --mountpoint "$BUNDLES/$BAS" -t squashfs -o SOURCE \
                         >/dev/null 2>&1; then
@@ -383,6 +385,23 @@ boot_arg_value() {
         esac
     done
     return 1
+}
+
+load_module_mode() {
+    local CONFIG_DIR="$1" CMDLINE_FILE="$2" FILE ARG CMDLINE
+    local -a ARGS=()
+    for FILE in "$CONFIG_DIR/config.conf" "$CONFIG_DIR"/config.conf.d/*.conf; do
+        [ -r "$FILE" ] && . "$FILE"
+    done
+    # Match the boot precedence: file settings, configured arguments, kernel arguments.
+    CMDLINE="${LIVE_CONFIG_CMDLINE:-} $(<"$CMDLINE_FILE")"
+    IFS=$' \t\n' read -r -d '' -a ARGS <<<"$CMDLINE" || true
+    for ARG in "${ARGS[@]}"; do
+        case "$ARG" in
+        live-config.module-mode=* | module-mode=*) LIVE_MODULE_MODE=${ARG#*=} ;;
+        esac
+    done
+    : "${LIVE_MODULE_MODE:=simple}"
 }
 
 bundle_extension() {
@@ -1067,9 +1086,42 @@ restart_xfce_panel() {
 # Deactivate MiniOS bundle of the given name
 # $1 = path to bundle file, or its name
 #
+check_bundle_drivers() (
+    set -o pipefail
+    local BUNDLE=$1 ROOT=${2-} KERNEL LIB TREE FILE REL LAYER LAYERS NAME
+    KERNEL=$(uname -r) || return 1
+    for LIB in lib usr/lib; do
+        TREE=$BUNDLE/$LIB/modules/$KERNEL
+        [[ -d $TREE && ! -L $BUNDLE/$LIB && ! -L $BUNDLE/$LIB/modules && ! -L $TREE ]] || continue
+        find "$TREE" -type f \( -name '*.ko' -o -name '*.ko.gz' -o -name '*.ko.xz' -o -name '*.ko.zst' \) -print0 | (
+            while IFS= read -r -d '' FILE; do
+                REL=${FILE#"$BUNDLE"}
+                # Check the physical path in the union; a higher symlink may
+                # redirect this name elsewhere (including on merged-/usr).
+                [[ -f $ROOT$REL ]] || continue
+                [[ $(realpath -e -- "$ROOT$REL") == "$ROOT$REL" ]] || continue
+                if [[ -z $LAYERS ]]; then LAYERS=$(print_branches layers) || exit 1; fi
+                while IFS= read -r LAYER; do
+                    [[ -d $LAYER ]] || exit 1
+                    [[ $LAYER -ef $BUNDLE ]] && break
+                    [[ ! -e $LAYER$REL ]] || continue 2
+                done <<<"$LAYERS"
+                [[ $LAYER -ef $BUNDLE ]] || exit 1
+                NAME=$(modinfo -F name "$FILE") && [[ -n $NAME ]] || exit 1
+                if [[ -d $ROOT/sys/module/${NAME//-/_} ]]; then
+                    echo "Driver $NAME is loaded. Unload it first or use sb next-boot disable ${BUNDLE##*/}." >&2
+                    exit 1
+                fi
+            done
+            exit 0
+        ) || return 1
+    done
+    return 0
+)
+
 deactivate() {
     local SB MATCH LOOP LOOPFILE candidate backing mountpoint suffix prefix EXT
-    local MANIFEST_BACKUP=""
+    local MANIFEST_BACKUP="" CACHE_SELECTION
 
     SB="$(basename -- "$1")"
     EXT=$(bundle_extension)
@@ -1100,6 +1152,8 @@ deactivate() {
     fi
     PACKAGE_FORMAT=$(active_package_format "" "$BUNDLES/$SB") ||
         die "Cannot verify module package state after deactivation"
+    check_bundle_drivers "$BUNDLES/$SB" || die "Cannot safely detach $SB; leaving it active."
+    CACHE_SELECTION=$(module_cache_groups "$BUNDLES/$SB")
 
     capture_xfce_panel_context
     trap 'restore_xfce_panel' EXIT
@@ -1142,9 +1196,11 @@ deactivate() {
     esac
     rm -f -- "${AUFS_BRANCH_LOCK}.pending/$SB"
 
+    # Keep the panel stopped through the refresh; the EXIT trap also handles failures.
+    fix_system "$CACHE_SELECTION" '' || die "MiniOS bundle $SB was detached, but runtime cache refresh failed."
+    restore_xfce_panel
+    trap - EXIT
     echo "MiniOS bundle deactivated: $SB"
-    # Keep the panel stopped until the dispatcher has refreshed MiniOS
-    # runtime caches.  The EXIT trap still restores it on every failure path.
 }
 
 have_dpkg_locks() {
@@ -1177,18 +1233,25 @@ refresh_dpkg() {
         die "Cannot refresh dpkg state after changing modules"
 }
 
+module_cache_groups() {
+    local SELECTOR=/usr/lib/live/module-cache-groups.sh SELECTION
+    if [[ $LIVE_MODULE_MODE == merged && -r $SELECTOR ]] && SELECTION=$(bash "$SELECTOR" "$1"); then
+        printf '%s\n' "$SELECTION"
+    else
+        # Older live-config, or a layer we could not inspect reliably.
+        echo all
+    fi
+}
+
 fix_system() {
     refresh_dpkg
     release_dpkg_locks
-    if [ "${LIVE_MODULE_MODE:-}" = "merged" ]; then
-        if [ -x "/usr/sbin/minios-update-users" ]; then
-            # fix users
-            /usr/sbin/minios-update-users "$BUNDLES" "$CHANGES" 2>/dev/null
-        fi
-        if [ -x "/usr/sbin/minios-update-cache" ]; then
-            # fix caches
-            /usr/sbin/minios-update-cache "$BUNDLES" 2>/dev/null
-        fi
+    [ "$LIVE_MODULE_MODE" = merged ] || return 0
+    if [ -x /usr/sbin/minios-update-users ]; then
+        /usr/sbin/minios-update-users "$BUNDLES" "$CHANGES" 2>/dev/null || true
+    fi
+    if [ -x /usr/sbin/minios-update-cache ]; then
+        MINIOS_CACHE_GROUPS="${1-all}" MINIOS_DRIVER_BUNDLE="$2" /usr/sbin/minios-update-cache "$BUNDLES" >&2
     fi
 }
 
@@ -1203,7 +1266,9 @@ aufs_support() {
 
 activate_and_refresh() {
     activate "$1"
-    fix_system
+    local BUNDLE="$BUNDLES/${ACTIVATION_PENDING##*/}"
+    fix_system "$(module_cache_groups "$BUNDLE")" "$BUNDLE" ||
+        die "MiniOS bundle ${ACTIVATION_PENDING##*/} is attached, but runtime cache refresh failed. Retry activation to finish."
     restart_xfce_panel
     rm -f -- "$ACTIVATION_PENDING" || die "Cannot finish pending activation"
     echo "MiniOS bundle activated: ${ACTIVATION_PENDING##*/}"
@@ -1315,19 +1380,9 @@ for required_command in findmnt losetup mount mountpoint umount; do
     command -v "$required_command" >/dev/null 2>&1 || die "Required command not found: $required_command"
 done
 
-if [ -r /etc/live/config.conf ]; then
-    . /etc/live/config.conf
-fi
-: "${LIVE_MODULE_MODE:=simple}"
-read -r -a BOOT_ARGUMENTS </proc/cmdline
-for ARG in "${BOOT_ARGUMENTS[@]}"; do
-    case "$ARG" in
-    live-config.module-mode=* | module-mode=*) LIVE_MODULE_MODE=${ARG#*=} ;;
-    esac
-done
-
 if [[ $1 == activate || $1 == deactivate ]]; then
     aufs_support
+    load_module_mode /etc/live /proc/cmdline
     if ! have_dpkg_locks; then
         if [[ -x /usr/bin/minios-dpkg-state ]]; then
             exec /usr/bin/minios-dpkg-state locked / /usr/bin/env MINIOS_DPKG_LOCKED=1 "$0" "$@"
@@ -1352,9 +1407,6 @@ case "$1" in
 "deactivate")
     [ $# -ge 2 ] || brief_help
     deactivate "$2"
-    fix_system
-    restore_xfce_panel
-    trap - EXIT
     ;;
 "savechanges")
     shift

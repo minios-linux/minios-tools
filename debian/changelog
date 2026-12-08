@@ -1,3 +1,16 @@
+minios-tools (1.11.2) unstable; urgency=medium
+
+  * Use the boot configuration and command-line precedence for the module
+    mode when activating or deactivating modules.
+  * Select the affected system caches when attaching a module or before
+    detaching it. Rebuild them against the resulting filesystem.
+  * Refuse to detach the layer that supplies a loaded driver. Report its
+    name so the user can unload it or disable the bundle for the next boot.
+  * Report cache refresh failures after a module change. Keep an incomplete
+    activation pending so it can finish on retry without remounting.
+
+ -- crims0n <crims0n@minios.dev>  Tue, 08 Dec 2026 15:05:50 +0300
+
 minios-tools (1.11.1) unstable; urgency=medium
 
   * Let savechanges capture directories marked impure by aufs-ng after a

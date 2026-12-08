@@ -10,7 +10,11 @@ setup() {
 
 load_sb_functions() {
     local source_file="$TEST_ROOT/sb-functions"
-    sed '/^if \[\[ $# -eq 0 \]\]; then$/,$d' "$SB" >"$source_file"
+    sed -e '/^if \[\[ $# -eq 0 \]\]; then$/,$d' \
+        -e 's@/usr/lib/live/module-cache-groups.sh@"$TEST_ROOT/cache-selector"@g' \
+        -e 's@/usr/sbin/minios-update-users@"$TEST_ROOT/users-helper"@g' \
+        -e 's@/usr/sbin/minios-update-cache@"$TEST_ROOT/cache-helper"@g' \
+        "$SB" >"$source_file"
     set --
     # shellcheck disable=SC1090
     source "$source_file"
@@ -80,6 +84,40 @@ mock_next_boot_mounts() {
     LIVE_MODULE_MODE=simple
     run refresh_dpkg
     [ "$status" -eq 0 ]
+    [ "$output" = simple ]
+}
+
+@test "module mode follows boot configuration and command-line precedence" {
+    load_sb_functions
+    local config="$TEST_ROOT/config" cmdline="$TEST_ROOT/cmdline"
+    unset LIVE_MODULE_MODE LIVE_CONFIG_CMDLINE
+    mkdir -p "$config/config.conf.d"
+    : >"$cmdline"
+
+    read_mode() {
+        load_module_mode "$config" "$cmdline"
+        printf '%s\n' "$LIVE_MODULE_MODE"
+    }
+
+    run read_mode
+    [ "$output" = simple ]
+
+    printf '%s\n' 'LIVE_MODULE_MODE=merged' >"$config/config.conf"
+    run read_mode
+    [ "$output" = merged ]
+
+    printf '%s\n' 'LIVE_MODULE_MODE=merged' >"$config/config.conf.d/10-first.conf"
+    printf '%s\n' 'LIVE_MODULE_MODE=simple' >"$config/config.conf.d/20-last.conf"
+    run read_mode
+    [ "$output" = simple ]
+
+    printf '%s\n' 'LIVE_CONFIG_CMDLINE="module-mode=simple' \
+        'live-config.module-mode=merged"' >>"$config/config.conf.d/20-last.conf"
+    run read_mode
+    [ "$output" = merged ]
+
+    printf '%s\n' 'live-config.module-mode=merged module-mode=simple' >"$cmdline"
+    run read_mode
     [ "$output" = simple ]
 }
 
@@ -378,29 +416,52 @@ SH
     done
 }
 
-@test "retrying an active module republishes dpkg status without mounting again" {
+@test "retrying a pending activation refreshes dpkg and caches without mounting again" {
     load_sb_functions
     local module="$TEST_ROOT/05-extra.sb"
     RAMSTORE="$TEST_ROOT/modules"
+    BUNDLES="$TEST_ROOT/bundles"
+    LIVE_MODULE_MODE=merged
     mkdir -p "$RAMSTORE"
     echo module >"$module"
     cp "$module" "$RAMSTORE/05-extra.sb"
+    cat >"$TEST_ROOT/cache-helper" <<'SH'
+#!/bin/bash
+[ "$1" = "${0%/*}/bundles" ] || exit 23
+[ "$MINIOS_CACHE_GROUPS" = schemas ] || exit 24
+[ "$MINIOS_DRIVER_BUNDLE" = "$1/05-extra.sb" ] || exit 25
+if [ ! -e "${0%/*}/cache-ready" ]; then
+    echo "injected cache failure" >&2
+    exit 42
+fi
+echo caches
+SH
+    printf '%s\n' '[[ $1 == "${0%/*}/bundles/05-extra.sb" ]] || exit 23' 'echo schemas' >"$TEST_ROOT/cache-selector"
+    chmod +x "$TEST_ROOT/cache-helper"
     aufs_manifest_lock() { :; }
     print_branches() { printf 'branch\t%s\n' "$backing"; }
     mount() { exit 23; }
     refresh_dpkg() { [[ -e "$TEST_ROOT/space" ]] || exit 1; echo refreshed; }
-    fix_system() { refresh_dpkg; echo caches; }
     restart_xfce_panel() { echo panel; }
     for backing in "$module" "$RAMSTORE/05-extra.sb"; do
         mkdir -p "$AUFS_BRANCH_LOCK.pending"
         touch "$AUFS_BRANCH_LOCK.pending/05-extra.sb"
-        rm -f "$TEST_ROOT/space"
+        rm -f "$TEST_ROOT/space" "$TEST_ROOT/cache-ready"
         run activate_and_refresh "$module"
         [ "$status" = 1 ]
         touch "$TEST_ROOT/space"
         run activate_and_refresh "$module"
+        [ "$status" = 1 ]
+        [[ $output == *'injected cache failure'* ]]
+        [[ $output == *'Retry activation to finish.'* ]]
+        [[ $output != *'MiniOS bundle activated:'* ]]
+        [ -f "$AUFS_BRANCH_LOCK.pending/05-extra.sb" ]
+
+        touch "$TEST_ROOT/cache-ready"
+        run activate_and_refresh "$module"
         [ "$status" = 0 ]
         [[ $output == $'refreshed\ncaches\npanel\nMiniOS bundle activated: 05-extra.sb' ]]
+        [ ! -e "$AUFS_BRANCH_LOCK.pending/05-extra.sb" ]
         run activate_and_refresh "$module"
         [ "$status" = 0 ]
         [ "$output" = refreshed ]
@@ -1150,8 +1211,10 @@ SH
         XFCE_PANEL_RESTART=false
     }
 
-    restart_xfce_panel
+    # Keep the panel's EXIT trap from replacing Bats' test completion trap.
+    run restart_xfce_panel
 
+    [ "$status" -eq 0 ]
     [ "$(cat "$log")" = $'capture\nstop\nrestore' ]
 }
 
@@ -1173,15 +1236,37 @@ SH
     [ ! -e "$log" ]
 }
 
+@test "detach guard blocks the visible provider of a loaded driver but permits a shadowed copy" {
+    load_sb_functions
+    local bundle="$TEST_ROOT/lower" upper="$TEST_ROOT/upper" rel="/usr/lib/modules/fixture/driver.ko.zst"
+    uname() { echo fixture; }
+    modinfo() { echo test-driver; }
+    print_branches() { printf '%s\n' "$upper" "$bundle"; }
+    mkdir -p "$bundle${rel%/*}" "$TEST_ROOT/union${rel%/*}" "$upper${rel%/*}" "$TEST_ROOT/union/sys/module/test_driver"
+    touch "$bundle$rel" "$TEST_ROOT/union$rel"
+    run check_bundle_drivers "$bundle" "$TEST_ROOT/union"
+    [ "$status" -ne 0 ]
+    [[ $output == *'Driver test-driver is loaded'*'next-boot disable'* ]]
+    touch "$upper$rel"
+    run check_bundle_drivers "$bundle" "$TEST_ROOT/union"
+    [ "$status" -eq 0 ]
+    rm "$upper$rel"
+    rmdir "$TEST_ROOT/union/sys/module/test_driver"
+    run check_bundle_drivers "$bundle" "$TEST_ROOT/union"
+    [ "$status" -eq 0 ]
+}
+
 @test "deactivate keeps the panel stopped until post-removal refresh completes" {
     load_sb_functions
     BUNDLES="$TEST_ROOT/bundles"
     RAMSTORE="$TEST_ROOT/ramstore"
     AUFS_BRANCH_MANIFEST="$TEST_ROOT/no-manifest"
-    mkdir -p "$BUNDLES/test.sb" "$BUNDLES/core.sb/var/lib/dpkg" "$RAMSTORE"
+    mkdir -p "$BUNDLES/core.sb/var/lib/dpkg" "$RAMSTORE"
     : >"$BUNDLES/core.sb/var/lib/dpkg/status"
     log="$TEST_ROOT/deactivate.log"
     rmdir_calls=0
+    LIVE_MODULE_MODE=merged
+    printf '%s\n' '[[ -d $1 ]] || exit 23' 'echo icons' >"$TEST_ROOT/cache-selector"
 
     aufs_manifest_lock() { return 0; }
     print_branches() { printf '%s\0' "$BUNDLES/test.sb" "$BUNDLES/core.sb"; }
@@ -1199,16 +1284,27 @@ SH
     backing_file_for_loop() { printf '%s\n' "$TEST_ROOT/source.sb"; }
     umount() { printf '%s\n' umount >>"$log"; return 0; }
     losetup() { return 0; }
+    fix_system() {
+        [ "$PACKAGE_FORMAT" = legacy ] && [ "$XFCE_PANEL_RESTART" = true ] || return 23
+        [[ $1 == icons && ! -d $BUNDLES/test.sb ]] || return 23
+        printf '%s\n' fix-system >>"$log"
+        return "$cache_status"
+    }
 
-    deactivate test.sb
-
-    [ "$PACKAGE_FORMAT" = legacy ]
-    [ "$XFCE_PANEL_RESTART" = true ]
-    [ "$(cat "$log")" = $'capture\nstop\nmanifest-remove\nmount-del\numount' ]
-    printf '%s\n' fix-system >>"$log"
-    restore_xfce_panel
-    trap - EXIT
-    [ "$(cat "$log")" = $'capture\nstop\nmanifest-remove\nmount-del\numount\nfix-system\nrestore' ]
+    for cache_status in 1 0; do
+        mkdir "$BUNDLES/test.sb"
+        : >"$log"
+        run deactivate test.sb
+        [ "$status" = "$cache_status" ]
+        [ ! -d "$BUNDLES/test.sb" ]
+        [ "$(cat "$log")" = $'capture\nstop\nmanifest-remove\nmount-del\numount\nfix-system\nrestore' ]
+        if [ "$cache_status" = 0 ]; then
+            [[ $output == *'MiniOS bundle deactivated: test.sb'* ]]
+        else
+            [[ $output == *'test.sb was detached, but runtime cache refresh failed.'* ]]
+            [[ $output != *'MiniOS bundle deactivated:'* ]]
+        fi
+    done
 }
 
 @test "restored Xfce panel does not inherit the AUFS or dpkg locks" {
