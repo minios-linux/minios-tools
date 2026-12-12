@@ -1,3 +1,11 @@
+minios-tools (1.11.3) unstable; urgency=medium
+
+  * When a filesystem such as AUFS cannot atomically exchange the source
+    and conversion result, suggest a separate output path that does not
+    already exist (issue #170).
+
+ -- crims0n <crims0n@minios.dev>  Sat, 12 Dec 2026 20:36:03 +0300
+
 minios-tools (1.11.2) unstable; urgency=medium
 
   * Use the boot configuration and command-line precedence for the module

@@ -586,11 +586,14 @@ def entry_identity(parent_fd, name):
 
 
 def rename_exchange(parent_fd, target, workspace_fd, staged):
-    if _RENAMEAT2 is None:
-        fail(5, "atomic exchange is unsupported")
-    if _RENAMEAT2(parent_fd, target, workspace_fd, staged, RENAME_EXCHANGE) != 0:
+    if _RENAMEAT2 is not None:
+        if _RENAMEAT2(parent_fd, target, workspace_fd, staged, RENAME_EXCHANGE) == 0:
+            return
         code = ctypes.get_errno()
-        raise OSError(code, os.strerror(code))
+        if code not in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS):
+            raise OSError(code, os.strerror(code))
+    fail(5, "cannot exchange the source and result atomically on this filesystem; "
+         "specify a separate, non-existing output path")
 
 
 def mount_id(descriptor):
