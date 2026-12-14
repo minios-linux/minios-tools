@@ -746,7 +746,8 @@ def check_in_place(parent_fd, target, source_fd, source_is_directory):
     if (parent.st_uid != os.geteuid() or parent.st_mode & 0o022 or
             source.st_uid != os.geteuid() or not expected_type(source.st_mode)):
         fail(5, "in-place conversion requires an owned source in an owned, "
-             "non-shared parent directory")
+             "non-shared parent directory; specify a separate, non-existing "
+             "output path instead")
     if mount_id(source_fd) != mount_id(parent_fd):
         fail(5, "in-place conversion cannot replace a mount point")
     source_identity = (source.st_dev, source.st_ino)

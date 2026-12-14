@@ -500,6 +500,31 @@ with open(os.path.join(parent, "module.sb"), "rb") as stream:
     [ -z "$output" ]
 }
 
+@test "whiteout failures preserve the extractor error and advise only on AUFS targets" {
+    make_stub_module "$TEST_ROOT/module.sb"
+    cat >"$TOOLS/unsquashfs" <<'FAKE'
+#!/bin/bash
+case "$1" in
+    -help) echo '-u[ser-xattrs]'; exit 0 ;;
+    -ll) exit 0 ;;
+esac
+echo 'FATAL ERROR: cannot create etc/.wh.K01ssh' >&2
+printf '%s\n' 'Parallel unsquashfs' '1437 inodes' 'progress' 'done'
+exit 1
+FAKE
+    printf '#!/bin/sh\necho "$TEST_FS"\n' >"$TOOLS/findmnt"
+    chmod +x "$TOOLS/findmnt"
+    TEST_FS=aufs run_stub "$TEST_ROOT/module.sb" "$OUT/tree"
+    [ "$status" -eq 5 ]
+    [[ $output == *"FATAL ERROR: cannot create etc/.wh.K01ssh"* ]]
+    [[ $output == *"AUFS reserves"* ]]
+    [ ! -e "$OUT/tree" ]
+    TEST_FS=ext4 run_stub "$TEST_ROOT/module.sb" "$OUT/tree"
+    [ "$status" -eq 5 ]
+    [[ $output != *"AUFS reserves"* ]]
+    [[ $output == *"FATAL ERROR: cannot create etc/.wh.K01ssh"* ]]
+}
+
 @test "unsquashfs status 2 never publishes a partial tree" {
     make_stub_module "$TEST_ROOT/module.sb"
     run env PATH="$TOOLS:$SYSTEM_PATH" NO_COLOR=1 UNSQUASHFS_STATUS=2 \

@@ -4,20 +4,27 @@
 **sb2dir** - Convert a compressed .sb module into a directory tree.
 
 ## SYNOPSIS
-`sb2dir [OPTIONS] SOURCE_MODULE TARGET_DIRECTORY`
+`sb2dir [OPTIONS] SOURCE_MODULE [TARGET_DIRECTORY]`
 
 ## DESCRIPTION
 **sb2dir** extracts *SOURCE_MODULE*, a SquashFS module, into
 *TARGET_DIRECTORY* with **unsquashfs**. The command does not require a
 particular source filename extension; **.sb** is the usual extension.
 
-The extraction is rootless and non-destructive by default. The source module is
+With an explicit target, extraction can run without root and preserves the
+source module. The source is
 opened before extraction and hashing, so replacing its pathname cannot redirect
 either operation. The source is never modified. An existing *TARGET_DIRECTORY*
 is never overwritten. The tree is extracted into a private staging directory on
 the destination filesystem and then published atomically without replacement.
 Cleanup verifies the private workspace identity; publication failures remove
 only the converter-owned output inode.
+
+Without a target, **sb2dir example.sb** replaces the file with a directory
+at the same path. This requires root, a root-owned source and parent, a parent
+not writable by group or others, and a filesystem supporting atomic exchange.
+Use **sb2dir example.sb example** to keep the original or when these
+requirements are not met.
 
 For editing and repackaging a system module, run **sb2dir --keep-ownership
 --allow-special** with administrator privileges. This retains the original
@@ -52,10 +59,9 @@ extraction is marked as such and cannot silently be repackaged with lost owners.
 * **--version**: Display version information and exit.
 
 ## ARGUMENTS
-* **SOURCE_MODULE**: The readable module to extract. It is never modified.
-  Required.
+* **SOURCE_MODULE**: The readable module to extract. Required.
 * **TARGET_DIRECTORY**: The directory to create. It must not already exist. Its
-  parent must exist. Required.
+  parent must exist. Required with **--json**.
 
 ## EXIT STATUS
 * **0**: Success.
@@ -80,6 +86,10 @@ extraction is marked as such and cannot silently be repackaged with lost owners.
    rejected unless **--allow-special** is given with sufficient privilege.
 3. The target directory must not exist; it is created atomically from a private
    staging directory.
+4. AUFS reserves names starting with `.wh.`. To preserve these whiteout files,
+   use a new target on another filesystem, for example `sb2dir example.sb
+   /tmp/example` if `/tmp` is tmpfs and has enough space. Moving only the
+   source file or changing `TMPDIR` does not change the target filesystem.
 
 ## OUTPUT AND PUBLICATION
 
@@ -92,7 +102,8 @@ Any non-zero exit from **unsquashfs** fails the extraction. The private staging
 directory is removed and no target is published. A tool process group that
 leaves descendants is terminated and treated as failure.
 
-Directory publication requires atomic `renameat2(RENAME_NOREPLACE)`. When a C
+Publishing a new directory requires atomic `renameat2(RENAME_NOREPLACE)`.
+In-place replacement uses `renameat2(RENAME_EXCHANGE)`. When a C
 library wrapper is unavailable, including on Bionic, **sb2dir** uses the
 supported direct system call. On a kernel, filesystem, or architecture where
 atomic no-replace directory publication is unavailable, it fails closed rather

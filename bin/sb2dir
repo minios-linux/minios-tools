@@ -362,7 +362,8 @@ phase extract
 TOOL_LOG=$(mktemp -p "${TMPDIR:-/tmp}" ".sb2dir-log.XXXXXX") || TOOL_LOG=/dev/null
 tool_status=0
 set -m
-"${UNSQUASHFS_CMD[@]}" >"$TOOL_LOG" 2>&1 &
+# Keep progress output out of the diagnostics, including in JSON mode.
+"${UNSQUASHFS_CMD[@]}" >/dev/null 2>"$TOOL_LOG" &
 CHILD_PID=$!
 set +m
 wait "$CHILD_PID" || tool_status=$?
@@ -370,7 +371,12 @@ finish_child_group || tool_status=125
 
 if (( tool_status != 0 )); then
     if [[ $TOOL_LOG != /dev/null ]]; then
-        tail -n 3 -- "$TOOL_LOG" >&2 || true
+        # A fatal error may precede several secondary failures.
+        awk 'NR <= 3 || /FATAL ERROR/' "$TOOL_LOG" >&2 || true
+        if grep -Fq '/.wh.' "$TOOL_LOG" &&
+           [[ $(findmnt -n -o FSTYPE -T "$TARGET_PARENT" 2>/dev/null) == aufs ]]; then
+            error "$(gettext "AUFS reserves .wh.* whiteout names. Specify a new target directory on a non-AUFS filesystem such as tmpfs or ext4.")"
+        fi
         rm -f -- "$TOOL_LOG"
         TOOL_LOG=""
     fi
